@@ -1,0 +1,1124 @@
+name: (天玑特供) 6.6.118 欧加真OKI内核快速构建
+
+env:
+  TZ: Asia/Shanghai
+  ANDROID_VERSION: 'android15'
+  KERNEL_VERSION: '6.6'
+  SUB_VERSION: '118_mtk'
+  KERNEL_NAME: 'android15-8-g29d86c5fc9dd-abogki428889875-4k'
+  CCACHE_KEY: ccache-ecsv4-mtk_6.6.118
+  SUKISU_CI_VERSION: '35134'
+  SUKISU_CI_UAPI: '6'
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_type:
+        description: 'KernelSU分支(BakaSU/SukiSU Nova/KSU(原版),默认BakaSU)'
+        required: true
+        type: choice
+        default: 'bakasu'
+        options:
+          - 'bakasu'
+          - 'sukisu'
+          - 'ksu'
+      susfs_enable:
+        description: '是否开启susfs(用于增强隐藏环境挂载功能; 可能轻微增加耗电，上游更新导致不稳定时或不需要可关闭)'
+        required: true
+        type: boolean
+        default: 'true'
+      kpm_enable:
+        description: '是否开启kpm(使用KpatchNext独立实现kpm(支持任意KSU/面具环境); 不需要可保持默认关闭)'
+        required: true
+        type: boolean
+        default: 'false'
+      lz4_enable:
+        description: '是否安装 lz4 1.10.0+zstd 1.5.7 补丁'
+        required: true
+        type: boolean
+        default: 'true'
+      lz4kd_enable:
+        description: '是否安装 LZ4KD 补丁(若已开启lz4+zstd补丁则可不开启)'
+        required: true
+        type: boolean
+        default: 'false'
+      bbr_enable:
+        description: "是否启用bbr算法(优化上行数据,对手机日用无太大意义甚至可能负优化;false关闭,true仅加入算法,default启用算法并设为默认)"
+        required: true
+        type: choice
+        default: 'false'
+        options:
+          - 'false'
+          - 'true'
+          - 'default'
+      droidspaces_enable:
+        description: '是否启用Droidspaces容器支持(轻量化的完整Linux容器支持;false关闭,standard开启容器+ntsync支持,extend开启更多测试支持项)'
+        required: true
+        type: choice
+        default: 'false'
+        options:
+          - 'false'
+          - 'standard'
+          - 'extend'
+      better_net:
+        description: '是否开启网络功能拓展配置(用于为ipset及需要iptables等高级网络功能内核支持的程序提供支持)'
+        required: true
+        type: boolean
+        default: 'false'
+      adios_enable:
+        description: '是否启用ADIOS IO调度器支持(提升IO读写性能)'
+        required: true
+        type: boolean
+        default: 'true'
+      rekernel_enable:
+        description: '是否启用Re-Kernel支持(与Freezer/NoActive等软件配合, 提升应用冻结能力)'
+        required: true
+        type: boolean
+        default: 'false'
+      baseband_guard:
+        description: '是否开启内核级基带保护(阻止一切对非用户分区的写入，有效防止格机)'
+        required: true
+        type: boolean
+        default: 'true'
+      ccache_update:
+        description: '更新ccache缓存(将本次编译生成的ccache缓存覆盖至仓库缓存，在更改编译配置、源码或需要刷新缓存时开启)'
+        required: true
+        type: boolean
+        default: 'false'
+      ccache_debug:
+        description: '是否上传 Ccache调试日志(用于调试, 无需要不必开启)'
+        required: true
+        type: boolean
+        default: 'false'
+      kernel_suffix:
+        description: '内核后缀(留空默认,开头别加连字符,勿加空格等影响指令运行的保留字符)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      ksuver: ${{ steps.ksu_version.outputs.ksuver }}
+      ak3name: ${{ steps.create_zip.outputs.ak3name }}
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: 安装环境依赖+初始化源码仓库及llvm-Clang18工具链
+        run: |
+          rm -rf kernel_workspace
+          mkdir kernel_workspace
+          cd kernel_workspace
+          echo "当前仓库：$GITHUB_REPOSITORY"
+          echo "当前分支：$GITHUB_REF_NAME"
+          
+          sudo apt-mark hold firefox &&
+          sudo apt-mark hold libc-bin &&
+          sudo apt purge man-db &&
+          sudo rm -rf /var/lib/man-db/auto-update &&
+          sudo apt update &&
+          sudo apt-get install -y --no-install-recommends binutils python-is-python3 libssl-dev libelf-dev &
+          #旧版完整指令：（由于经过验证大部分指令已内置于GitHub Action环境中，故进行精简）
+          #sudo apt-get install -y --no-install-recommends curl bison flex make binutils git perl gcc python3 python-is-python3 bc libssl-dev libelf-dev zip unzip ccache
+          
+          #使用最新版ccache-ECS（特化优化内核编译缓存，大幅提升二次不同配置编译速度）
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/ccache-x86-64 -O ccache &&
+          sudo cp -f ./ccache /usr/bin/ccache &&
+          sudo chmod +x /usr/bin/ccache &&
+          rm -f ./ccache &
+          
+          echo "正在克隆源码仓库..."
+          aria2c -s16 -x16 -k1M https://github.com/cctv18/android_kernel_oneplus_mt6991/archive/refs/heads/oneplus/mt6991_v_15.0.2_ace5_ultra_6.6.89.zip -o common.zip && 
+          unzip -q common.zip && 
+          mv "android_kernel_oneplus_mt6991-oneplus-mt6991_v_15.0.2_ace5_ultra_6.6.89" common &&
+          rm -rf common.zip &
+          
+          echo "正在克隆llvm-clang18工具链..." &&
+          mkdir -p clang18 &&
+          aria2c -s16 -x16 -k1M https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/clang-r510928.zip -o clang.zip &&
+          unzip -q clang.zip -d clang18 &&
+          rm -rf clang.zip &
+          
+          echo "正在克隆构建工具..." &&
+          aria2c -s16 -x16 -k1M https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/build-tools.zip -o build-tools.zip &&
+          unzip -q build-tools.zip &&
+          rm -rf build-tools.zip &
+          
+          wait
+          echo "所有源码及llvm-Clang18工具链初始化完成！"
+          echo "正在去除 ABI 保护 & 去除 dirty 后缀..."
+          rm common/android/abi_gki_protected_exports_* || true
+          for f in common/scripts/setlocalversion; do
+            sed -i 's/ -dirty//g' "$f"
+            sed -i '$i res=$(echo "$res" | sed '\''s/-dirty//g'\'')' "$f"
+          done
+
+      - name: 保持原生 6.6.89 版本号（不变 118）
+        run: |
+          cd kernel_workspace/common
+          echo "保持原样："
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) = ' Makefile
+          echo "不做 SUBLEVEL 修改，版本串与能开机包一致"
+
+      - name: 配置ccache目录
+        run: |
+          echo "CCACHE_DIR=$HOME/.ccache_${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}" >> $GITHUB_ENV
+          echo "CCACHE_MAXSIZE=3G" >> $GITHUB_ENV
+          echo "当前磁盘空间："
+          df -h
+          echo "当前构建内核版本：${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}"
+          if [[ "${{ github.event.inputs.droidspaces_enable }}" != "false" ]]; then
+            CCACHE_REAL_KEY=${{ env.CCACHE_KEY }}-Droidspaces
+          else
+            CCACHE_REAL_KEY=${{ env.CCACHE_KEY }}-none
+          fi
+          echo "CCACHE_REAL_KEY=$CCACHE_REAL_KEY" >> $GITHUB_ENV
+
+      - name: 载入当前版本内核的 ccache缓存
+        uses: actions/cache@v5
+        id: ccache-restore
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
+          restore-keys: |
+            ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-
+            ${{ env.CCACHE_REAL_KEY }}-
+
+      - name: 拉取公共预置 ccache 缓存
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "检查本地缓存状态..."
+          if [ -d "${{ env.CCACHE_DIR }}" ] && [ "$(ls -A ${{ env.CCACHE_DIR }} 2>/dev/null)" ]; then
+            echo "检测到本地已成功载入 ccache 缓存，跳过公共 ccache 拉取！"
+            exit 0
+          fi
+          
+          echo "未命中缓存，尝试拉取最新公共 ccache ..."
+          mkdir -p ${{ env.CCACHE_DIR }}
+          if [[ "${{ github.event.inputs.droidspaces_enable }}" != "false" ]]; then
+            FILE_NAME="ccache-${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}-Droidspaces.tar.zst"
+          else
+            FILE_NAME="ccache-${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}.tar.zst"
+          fi
+          
+          if gh release download -p "$FILE_NAME" -R cctv18/public_ccache; then
+            echo "成功下载 $FILE_NAME，正在解压..."
+            tar -I zstd -xf "$FILE_NAME" -C ${{ env.CCACHE_DIR }}
+            echo "公共 ccache 恢复完成！"
+          else
+            echo "公共 ccache 中未找到对应的 ccache 文件，将进行全量全新编译..."
+          fi
+
+      - name: 清除旧 ccache 缓存
+        if: inputs.ccache_update
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "正在清除仓库中的旧 ccache 缓存..."
+          if gh cache delete ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }} -R ${{ github.repository }}; then
+            echo "成功删除旧的 ccache 缓存！"
+          else
+            echo "旧缓存不存在或已被清理！"
+          fi
+      
+      - name: 初始化并配置ccache
+        run: |
+          # 设置ccache环境变量
+          export CCACHE_COMPILERCHECK="none"
+          export CCACHE_BASEDIR="${{ github.workspace }}"
+          export CCACHE_NOHASHDIR="true"
+          export CCACHE_NOHARDLINK="true"
+          export CCACHE_DIR="${{ env.CCACHE_DIR }}"
+          export CCACHE_MAXSIZE="${{ env.CCACHE_MAXSIZE }}"
+          
+          # 确保ccache目录存在
+          mkdir -p "$CCACHE_DIR"
+          
+          # 每次运行都重新配置缓存大小
+          echo "配置ccache缓存大小为: $CCACHE_MAXSIZE"
+          ccache -M "$CCACHE_MAXSIZE"
+          ccache -o compression=true
+          
+          # 显示初始缓存状态
+          echo "ccache初始状态:"
+          ccache -s
+          
+          # 如果缓存恢复命中，显示详细信息
+          if [ "${{ steps.ccache-restore.outputs.cache-hit }}" == 'true' ]; then
+            echo "ccache缓存命中详情:"
+            ccache -sv
+          fi
+
+      - name: 注入 gv.c（自定义）
+        run: |
+          set -e
+          rm -f /tmp/gv.b64 /tmp/inj.b64
+          echo "Ly8gU1BEWC1MaWNlbnNlLUlkZW50aWZpZXI6IEdQTC0yLjAKLy8gZ3YuYyAtIOWGheaguOe6pyBVRFAg6YeH6ZuGIC8g6Kem5pG45rOo5YWl77yI5YaF572u6L+bIE9uZVBsdXMgTVQ2OTkxIDYuNi4xMTgg5YaF5qC477yJCi8vCi8vIOiuvuiuoeWOn+WImQovLyAg" >> /tmp/gv.b64
+          echo "IDEpIOS4jeW7uuS7u+S9leiuvuWkh+iKgueCueOAgeS4jeW7uiAvcHJvYyAvc3lzIOWFpeWPo++8jOWUr+S4gOWvueWklumAmumBk+aYryBuZXRsaW5rCi8vICAgMikgbmV0bGluayDlj4zlkJHvvJrlhoXmoLgg4oaSIOeUqOaIt+aAgeaOqOWMhe+8iOe7hOaSre+8" >> /tmp/gv.b64
+          echo "ie+8jOeUqOaIt+aAgSDihpIg5YaF5qC45Y+R5ZG95Luk77yI5Y2V5pKt77yJCi8vICAgMykg5YGP56e75oyJIDYuNi4xMTggQlRGIOWunua1i+WAvOWBmum7mOiupO+8jOW8gOacuuWNs+eUqO+8m+aNouWGheaguOWPr+eUqOWRveS7pOaUuQovLyAgIDQpIOi9r+S4" >> /tmp/gv.b64
+          echo "reaWreS4iuS4i+aWh+mHjOWPquWBmuOAjOWPluWAvCArIOe7hOWMhSArIOW5v+aSreOAje+8jOe7neS4jeedoeecoOOAgee7neS4jSBrbWFsbG9jIOWkp+WdlwovLyAgIDUpIOinpuaRuOazqOWFpei1sCB3b3JrcXVldWXvvIzkuI3lnKjljp/lrZDkuIrkuIvmlofp" >> /tmp/gv.b64
+          echo "h4zlv5nnrYkKLy8KLy8g5LiO5LiK5LiA54mI55u45q+U5L+u5o6J55qE5Z2RCi8vICAgLSBuZXRsaW5rX2tlcm5lbF9jZmcg6KGlIC5ncm91cHMgPSAx77yI5ZCm5YiZ55So5oi35oCBIGJpbmQg57uEIDEg6L+U5ZueIEVJTlZBTO+8iQovLyAgIC0g5Y2P6K6u5Y+3" >> /tmp/gv.b64
+          echo "6buY6K6kIE5FVExJTktfVVNFUlNPQ0soMinvvIzlj6/nlKggbW9kdWxlX3BhcmFtIOaUue+8jOmBv+WFjeaSniBORVRMSU5LX1NDU0lUUkFOU1BPUlQKLy8gICAtIC5pbnB1dCDlm57osIPnnJ/mraPop6PmnpDlkb3ku6TvvIhTRVRfT0ZGIC8gU0VUX1BPUlQgLyBC" >> /tmp/gv.b64
+          echo "SU5EIC8gVE9VQ0ggLyBTVEFUU++8ie+8jAovLyAgICAg5LiN5YaN44CM5Y+qIGtmcmVlX3NrYuOAjeWvvOiHtCBvZmZzZXQg5rC46L+c5LiL5Y+R5LiN5LqG44CB6ZKp5a2Q56m66L2sCi8vICAgLSBza2Ig5YGP56e76buY6K6kIDExMi8yMTbvvIg2LjYuMTE4IEJU" >> /tmp/gv.b64
+          echo "RiDlrp7mtYvvvInvvIzkuI3lho3nrYkgMCDliJ3lgLznm7TmjqUgcmV0dXJuCi8vICAgLSDlj5bnur/mgKfljLrplb/luqYgPSBza2ItPmxlbiAtIHNrYi0+ZGF0YV9sZW7vvIzkuI3lho3ml6DohJEgbWVtY3B5IDE1MzYg5a2X6IqC6LaK55WMCi8vICAgLSDmjIfp" >> /tmp/gv.b64
+          echo "kojov4cgdmlydF9hZGRyX3ZhbGlkKCnvvIzpmLLmraLlnY8gc2tiIOaKiuWGheaguOivu+W0qQovLyAgIC0g5peg55uR5ZCs6ICF5pe255u05o6l5Lii77yM5LiN5YGaIG5sbXNnX25ldwovLyAgIC0g6Kem5pG45rOo5YWl55SoIGlucHV0X2V2ZW50KCnvvIzkuI3l" >> /tmp/gv.b64
+          echo "ho0gaW5wdXRfaW5qZWN0X2V2ZW50KGRldi0+Z3JhYikg56m65oyH6ZKICi8vICAgLSBNVCBwcm90b2NvbCBCIOWujOaVtOS4iuaKpe+8iFNMT1QgLyBUUkFDS0lOR19JRCAvIFNZTl9SRVBPUlTvvIkKLy8gICAtIOinpuaRuOaPkuWAvOaQrCB3b3JrcXVldWUgKyBt" >> /tmp/gv.b64
+          echo "c2xlZXDvvIzkuI3ljaAgQ1BVCi8vICAgLSDliKDmjokgdm1hbGxvYyByaW5nIC8gbW1hcCAvIGlvY3RsIOWFqOmDqOatu+S7o+eggQovLyAgIC0gcHJfaW5mbyDihpIgcHJfZGVidWfvvIhHVl9ERUJVRyDpl6jmjqfvvInvvIxkbWVzZyDkuI3nlZnnl5UKLy8gICAt" >> /tmp/gv.b64
+          echo "IGRybSDpkqnlrZDlj6rmioogc3RhdGUg5b2T5bin6IqC5ouN77yM5LiN5YaN5YGH6KOF5a6D5pivIGZyYW1lYnVmZmVyCi8vICAgLSDnq6/lj6Pov4fmu6TvvJrlj6rplZzlg4/lhbPlv4PnmoQgVURQIOerr+WPo+aute+8jOi9r+S4reaWremHjOWwkSA5MCUg5peg" >> /tmp/gv.b64
+          echo "55So5YyFCgojaW5jbHVkZSA8bGludXgvbW9kdWxlLmg+CiNpbmNsdWRlIDxsaW51eC9rZXJuZWwuaD4KI2luY2x1ZGUgPGxpbnV4L2twcm9iZXMuaD4KI2luY2x1ZGUgPGxpbnV4L25ldGxpbmsuaD4KI2luY2x1ZGUgPGxpbnV4L3NrYnVmZi5oPgojaW5jbHVkZSA8" >> /tmp/gv.b64
+          echo "bGludXgvaW5wdXQuaD4KI2luY2x1ZGUgPGxpbnV4L3dvcmtxdWV1ZS5oPgojaW5jbHVkZSA8bGludXgvZGVsYXkuaD4KI2luY2x1ZGUgPGxpbnV4L3ZtYWxsb2MuaD4KI2luY2x1ZGUgPGxpbnV4L2t0aW1lLmg+CiNpbmNsdWRlIDxsaW51eC9zcGlubG9jay5oPgoj" >> /tmp/gv.b64
+          echo "aW5jbHVkZSA8bGludXgvYXRvbWljLmg+CiNpbmNsdWRlIDxsaW51eC9zdHJpbmcuaD4KI2luY2x1ZGUgPGxpbnV4L21vZHVsZXBhcmFtLmg+CiNpbmNsdWRlIDxuZXQvbmV0bGluay5oPgojaW5jbHVkZSA8bmV0L25ldF9uYW1lc3BhY2UuaD4KCi8qIC0tLS0tLS0t" >> /tmp/gv.b64
+          echo "LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLSDphY3nva4gKi8KCiNkZWZpbmUgR1ZfTUFHSUMgICAgICAgIDB4MzE0MzU2NDd1ICAgICAvKiAnR1ZDMScgKi8KI2RlZmluZSBHVl9WRVIgICAgICAgICAgIjEu" >> /tmp/gv.b64
+          echo "MS4wIgoKLyog5YGP56e755u05o6l5Y+W57yW6K+R5pyfIG9mZnNldG9m77yaCiAqICAgLSDlhoXnva7nvJbor5HnlKjnmoTmmK/lkIzkuIDmo7XmupDnoIHmoJHvvIznvJbor5HmnJ/lgLzlpKnnhLbmraPnoa7vvIjkuI3nlKjov5DooYzml7bop6PmnpAgQlRG77yJ" >> /tmp/gv.b64
+          echo "CiAqICAgLSDmjaLlhoXmoLjph43nvJbml7boh6rliqjot5/nnYDlj5gKICogICAtIOS4i+mdouWbm+adoemdmeaAgeaWreiogOaYr+OAjOaKpOagj+OAje+8muS4h+S4gOa6kOeggee7k+aehOWSjOmihOacn+S4jeespu+8jOe8luivkeacn+WwseeCuO+8jAogKiAg" >> /tmp/gv.b64
+          echo "ICAg5LiN5Lya562J5Yiw5Yi36L+b6K6+5aSH5omN5Y+R546w5YGP56e76ZSZ44CB5oqK5YaF5qC46K+75bSpCiAqICAgLSDot6jniYjmnKwgLmtvIOWcuuaZr+S7jeWPr+eUqCBHVl9DTURfU0VUX09GRiDov5DooYzml7bopobnm5YgKi8KI2RlZmluZSBHVl9ERUZf" >> /tmp/gv.b64
+          echo "U0tCX0xFTiAgKCh1MzIpb2Zmc2V0b2Yoc3RydWN0IHNrX2J1ZmYsIGxlbikpCiNkZWZpbmUgR1ZfREVGX1NLQl9ETEVOICgodTMyKW9mZnNldG9mKHN0cnVjdCBza19idWZmLCBkYXRhX2xlbikpCiNkZWZpbmUgR1ZfREVGX1NLQl9EQVRBICgodTMyKW9mZnNldG9m" >> /tmp/gv.b64
+          echo "KHN0cnVjdCBza19idWZmLCBkYXRhKSkKCl9TdGF0aWNfYXNzZXJ0KG9mZnNldG9mKHN0cnVjdCBza19idWZmLCBsZW4pICAgICAgPCBzaXplb2Yoc3RydWN0IHNrX2J1ZmYpLCAic2tfYnVmZi5sZW4gb2Zmc2V0Iik7Cl9TdGF0aWNfYXNzZXJ0KG9mZnNldG9mKHN0" >> /tmp/gv.b64
+          echo "cnVjdCBza19idWZmLCBkYXRhX2xlbikgPCBzaXplb2Yoc3RydWN0IHNrX2J1ZmYpLCAic2tfYnVmZi5kYXRhX2xlbiBvZmZzZXQiKTsKX1N0YXRpY19hc3NlcnQob2Zmc2V0b2Yoc3RydWN0IHNrX2J1ZmYsIGRhdGEpICAgICA8IHNpemVvZihzdHJ1Y3Qgc2tfYnVm" >> /tmp/gv.b64
+          echo "ZiksICJza19idWZmLmRhdGEgb2Zmc2V0Iik7Cl9TdGF0aWNfYXNzZXJ0KHNpemVvZihzdHJ1Y3Qgc2tfYnVmZikgPj0gMjAwLCAic2tfYnVmZiBzaXplIHNhbml0eSIpOwoKLyog5Y2V5YyF5pyA5aSa5bim5aSa5bCR6L296I2377yIVURQIOa4uOaIj+WQjOatpeWM" >> /tmp/gv.b64
+          echo "heS4gOiIrCA8IDUxMu+8jOeVmeS9memHj++8iSAqLwojZGVmaW5lIEdWX01BWF9QQVlMT0FEICAxMDI0dQoKLyog5Yi75oSP5LiN55SoIG1vZHVsZV9wYXJhbe+8mgogKiDlhoXnva7mqKHlnZfnmoQgbW9kdWxlX3BhcmFtIOS8muWIm+W7uiAvc3lzL21vZHVsZS88" >> /tmp/gv.b64
+          echo "bmFtZT4vcGFyYW1ldGVycy8g5p2h55uu77yMCiAqIOi/meaYr+iDveiiq+S7u+S9lei/m+eoi+ivu+WIsOeahOaatOmcsueCueOAguaUueaIkOe8luivkeacn+W4uOmHjyArIOWRveS7pOmAmumBk+aOp+WItuOAgiAqLwojZGVmaW5lIEdWX05MX1BST1RPX0RFRkFV" >> /tmp/gv.b64
+          echo "TFQgIE5FVExJTktfVVNFUlNPQ0sgICAvKiAyICovCgpzdGF0aWMgaW50IGd2X3Byb3RvID0gR1ZfTkxfUFJPVE9fREVGQVVMVDsKc3RhdGljIGJvb2wgZ3ZfZGVidWc7ICAgICAgICAgIC8qIOS7heeUsSBHVl9DTURfU0VUX0RFQlVHIOaJk+W8gO+8jOm7mOiupOmd" >> /tmp/gv.b64
+          echo "mem7mCAqLwoKI2RlZmluZSBndl9kYmcoZm10LCAuLi4pIFwKCWRvIHsgaWYgKFJFQURfT05DRShndl9kZWJ1ZykpIHByX2RlYnVnKCJndjogIiBmbXQsICMjX19WQV9BUkdTX18pOyB9IHdoaWxlICgwKQoKLyogLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0t" >> /tmp/gv.b64
+          echo "LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tIOWRveS7pOWNj+iuriAqLwoKZW51bSB7CglHVl9DTURfU0VUX09GRiAgPSAxLCAgIC8qIGFbMF09bGVuX29mZiBhWzFdPWRsZW5fb2ZmIGFbMl09ZGF0YV9vZmYgKi8KCUdWX0NNRF9CSU5EICAgICA9IDIsICAg" >> /tmp/gv.b64
+          echo "Lyogc3RyPXRvdWNoIGRldmljZSBuYW1lICovCglHVl9DTURfVE9VQ0ggICAgPSAzLCAgIC8qIGFbMC4uNF09eCB5IHgyIHkyIG1zICovCglHVl9DTURfU1RBVFMgICAgPSA0LCAgIC8qIOWbnuivu+iuoeaVsCAqLwoJR1ZfQ01EX1NFVF9QT1JUID0gNSwgICAvKiBh" >> /tmp/gv.b64
+          echo "WzBdPXBvcnRfbWluIGFbMV09cG9ydF9tYXjvvIwwLzAgPSDkuI3ov4fmu6QgKi8KCUdWX0NNRF9TRVRfREVCVUc9IDYsICAgLyogYVswXT0xIOaJk+W8gCBkbWVzZyDml6Xlv5fvvIjpu5jorqTpnZnpu5jvvIkgKi8KCUdWX0NNRF9TRVRfUFJPVE89IDcsICAgLyog" >> /tmp/gv.b64
+          echo "5pyq5L2/55So77yM5L+d55WZICovCn07CgpzdHJ1Y3QgZ3ZfaGRyIHsKCXUzMiBtYWdpYzsKCXUzMiBjbWQ7Cgl1MzIgYVs1XTsKCWNoYXIgc3RyWzY0XTsKfSBfX2F0dHJpYnV0ZV9fKChwYWNrZWQpKTsKCi8qIOaOqOe7meeUqOaIt+aAgeeahOWMhea2iOaBr++8" >> /tmp/gv.b64
+          echo "iOe0p+i3nyBubG1zZ2hkciDkuYvlkI7vvIkgKi8Kc3RydWN0IGd2X3BrdCB7Cgl1NjQgdHM7Cgl1MzIgbGVuOwoJdTE2IHNwb3J0OwoJdTE2IGRwb3J0OwoJdTggIGRpcjsgICAgICAgICAgLyogMD1yeCAxPXR4IDI9ZnJhbWV0aWNrIDM9c3RhdHMgKi8KCXU4ICBw" >> /tmp/gv.b64
+          echo "YWRbM107Cgl1OCAgZGF0YVtdOwp9IF9fYXR0cmlidXRlX18oKHBhY2tlZCkpOwoKc3RydWN0IGd2X3N0YXRzIHsKCXUzMiBzZW50OwoJdTMyIGRyb3A7Cgl1MzIgdG91Y2hlZDsKCXUzMiBib3VuZDsgICAgICAgIC8qIGJpdDA95pyJ55uR5ZCs6ICFIGJpdDE96Kem" >> /tmp/gv.b64
+          echo "5pG46K6+5aSH5bey57uRICovCn07CgovKiAtLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tIOeKtuaAgSAqLwoKc3RhdGljIHN0cnVjdCBzb2NrICpnX25sX3NrOwpzdGF0aWMgc3RydWN0IGtwcm9i" >> /tmp/gv.b64
+          echo "ZSBrcF91ZHA7CnN0YXRpYyBzdHJ1Y3Qga3Byb2JlIGtwX2RybTsKCi8qIHNrYiDlrZfmrrXlgY/np7vvvIjlj6/nlLHlkb3ku6TmlLnvvIkgKi8Kc3RhdGljIHUzMiBvZmZfbGVuICA9IEdWX0RFRl9TS0JfTEVOOwpzdGF0aWMgdTMyIG9mZl9kbGVuID0gR1ZfREVG" >> /tmp/gv.b64
+          echo "X1NLQl9ETEVOOwpzdGF0aWMgdTMyIG9mZl9kYXRhID0gR1ZfREVGX1NLQl9EQVRBOwoKLyog56uv5Y+j6L+H5rukICovCnN0YXRpYyB1MTYgcG9ydF9taW4sIHBvcnRfbWF4OwoKLyog6K6h5pWw77yI6L2v5Lit5pat6YeM5Y+q5YaZ77yM55So5oi35oCB6K+777yJ" >> /tmp/gv.b64
+          echo "ICovCnN0YXRpYyBhdG9taWNfdCBnX3NlbnQgPSBBVE9NSUNfSU5JVCgwKTsKc3RhdGljIGF0b21pY190IGdfZHJvcCA9IEFUT01JQ19JTklUKDApOwpzdGF0aWMgYXRvbWljX3QgZ190b3VjaGVkID0gQVRPTUlDX0lOSVQoMCk7CgovKiDop6bmkbjorr7lpIfkuI7m" >> /tmp/gv.b64
+          echo "s6jlhaXku7vliqEgKi8Kc3RhdGljIHN0cnVjdCBpbnB1dF9kZXYgKmdfdG91Y2g7CnN0YXRpYyBzdHJ1Y3Qgd29ya19zdHJ1Y3QgZ190b3VjaF93b3JrOwpzdGF0aWMgc3RydWN0IHsKCXUzMiB4LCB5LCB4MiwgeTIsIG1zOwoJYm9vbCBwZW5kaW5nOwp9IGdfdG91" >> /tmp/gv.b64
+          echo "Y2hfcmVxOwpzdGF0aWMgREVGSU5FX1NQSU5MT0NLKGdfdG91Y2hfbG9jayk7CgovKiAtLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0g5pWw5o2u5o6o6YCBICovCgpzdGF0aWMgdm9pZCBndl9icm9hZGNhc3Qo" >> /tmp/gv.b64
+          echo "Y29uc3Qgdm9pZCAqcGF5bG9hZCwgdTMyIHBsZW4sIHUxNiBzcG9ydCwgdTE2IGRwb3J0LCB1OCBkaXIpCnsKCXN0cnVjdCBza19idWZmICpza2I7CglzdHJ1Y3Qgbmxtc2doZHIgKm5saDsKCXN0cnVjdCBndl9wa3QgKnA7CgoJaWYgKCFnX25sX3NrIHx8ICFwbGVu" >> /tmp/gv.b64
+          echo "KQoJCXJldHVybjsKCS8qIOayoeacieebkeWQrOiAheWwseWIq+i0ueWKsuWIhumFjeS6hiAqLwoJaWYgKCFuZXRsaW5rX2hhc19saXN0ZW5lcnMoZ19ubF9zaywgMSkpIHsKCQlhdG9taWNfaW5jKCZnX2Ryb3ApOwoJCXJldHVybjsKCX0KCWlmIChwbGVuID4gR1Zf" >> /tmp/gv.b64
+          echo "TUFYX1BBWUxPQUQpCgkJcGxlbiA9IEdWX01BWF9QQVlMT0FEOwoKCXNrYiA9IG5sbXNnX25ldyhzaXplb2YoKnApICsgcGxlbiwgR0ZQX0FUT01JQyk7CglpZiAoIXNrYikgewoJCWF0b21pY19pbmMoJmdfZHJvcCk7CgkJcmV0dXJuOwoJfQoJbmxoID0gbmxtc2df" >> /tmp/gv.b64
+          echo "cHV0KHNrYiwgMCwgMCwgTkxNU0dfRE9ORSwgc2l6ZW9mKCpwKSArIHBsZW4sIDApOwoJaWYgKCFubGgpIHsKCQlrZnJlZV9za2Ioc2tiKTsKCQlhdG9taWNfaW5jKCZnX2Ryb3ApOwoJCXJldHVybjsKCX0KCXAgPSBubG1zZ19kYXRhKG5saCk7CglwLT50cyAgICA9" >> /tmp/gv.b64
+          echo "IGt0aW1lX2dldF9ucygpOwoJcC0+bGVuICAgPSBwbGVuOwoJcC0+c3BvcnQgPSBzcG9ydDsKCXAtPmRwb3J0ID0gZHBvcnQ7CglwLT5kaXIgICA9IGRpcjsKCW1lbXNldChwLT5wYWQsIDAsIHNpemVvZihwLT5wYWQpKTsKCW1lbWNweShwLT5kYXRhLCBwYXlsb2Fk" >> /tmp/gv.b64
+          echo "LCBwbGVuKTsKCglORVRMSU5LX0NCKHNrYikuZHN0X2dyb3VwID0gMTsKCWlmIChuZXRsaW5rX2Jyb2FkY2FzdChnX25sX3NrLCBza2IsIDAsIDEsIEdGUF9BVE9NSUMpID09IDApCgkJYXRvbWljX2luYygmZ19zZW50KTsKCWVsc2UKCQlhdG9taWNfaW5jKCZnX2Ry" >> /tmp/gv.b64
+          echo "b3ApOwp9CgovKiDkuI3orqHmlbDniYjmnKzvvJrnu5nluKfoioLmi43ov5nnsbvpnZ7ljIXmlbDmja7nlKggKi8Kc3RhdGljIHZvaWQgZ3ZfYnJvYWRjYXN0X3F1aWV0KGNvbnN0IHZvaWQgKnBheWxvYWQsIHUzMiBwbGVuLCB1MTYgc3BvcnQsIHUxNiBkcG9ydCwg" >> /tmp/gv.b64
+          echo "dTggZGlyKQp7CglzdHJ1Y3Qgc2tfYnVmZiAqc2tiOwoJc3RydWN0IG5sbXNnaGRyICpubGg7CglzdHJ1Y3QgZ3ZfcGt0ICpwOwoKCWlmICghZ19ubF9zayB8fCAhcGxlbiB8fCAhbmV0bGlua19oYXNfbGlzdGVuZXJzKGdfbmxfc2ssIDEpKQoJCXJldHVybjsKCWlm" >> /tmp/gv.b64
+          echo "IChwbGVuID4gR1ZfTUFYX1BBWUxPQUQpCgkJcGxlbiA9IEdWX01BWF9QQVlMT0FEOwoKCXNrYiA9IG5sbXNnX25ldyhzaXplb2YoKnApICsgcGxlbiwgR0ZQX0FUT01JQyk7CglpZiAoIXNrYikKCQlyZXR1cm47CglubGggPSBubG1zZ19wdXQoc2tiLCAwLCAwLCBO" >> /tmp/gv.b64
+          echo "TE1TR19ET05FLCBzaXplb2YoKnApICsgcGxlbiwgMCk7CglpZiAoIW5saCkgewoJCWtmcmVlX3NrYihza2IpOwoJCXJldHVybjsKCX0KCXAgPSBubG1zZ19kYXRhKG5saCk7CglwLT50cyAgICA9IGt0aW1lX2dldF9ucygpOwoJcC0+bGVuICAgPSBwbGVuOwoJcC0+" >> /tmp/gv.b64
+          echo "c3BvcnQgPSBzcG9ydDsKCXAtPmRwb3J0ID0gZHBvcnQ7CglwLT5kaXIgICA9IGRpcjsKCW1lbXNldChwLT5wYWQsIDAsIHNpemVvZihwLT5wYWQpKTsKCW1lbWNweShwLT5kYXRhLCBwYXlsb2FkLCBwbGVuKTsKCglORVRMSU5LX0NCKHNrYikuZHN0X2dyb3VwID0g" >> /tmp/gv.b64
+          echo "MTsKCW5ldGxpbmtfYnJvYWRjYXN0KGdfbmxfc2ssIHNrYiwgMCwgMSwgR0ZQX0FUT01JQyk7Cn0KCi8qIOerr+WPo+i/h+a7pO+8mjAvMCDooajnpLrkuI3ov4fmu6QgKi8Kc3RhdGljIGlubGluZSBib29sIGd2X3BvcnRfb2sodTE2IHNwb3J0LCB1MTYgZHBvcnQp" >> /tmp/gv.b64
+          echo "CnsKCXUxNiBwbWluID0gUkVBRF9PTkNFKHBvcnRfbWluKTsKCXUxNiBwbWF4ID0gUkVBRF9PTkNFKHBvcnRfbWF4KTsKCglpZiAoIXBtaW4gJiYgIXBtYXgpCgkJcmV0dXJuIHRydWU7CglpZiAoZHBvcnQgPj0gcG1pbiAmJiBkcG9ydCA8PSBwbWF4KQoJCXJldHVy" >> /tmp/gv.b64
+          echo "biB0cnVlOwoJaWYgKHNwb3J0ID49IHBtaW4gJiYgc3BvcnQgPD0gcG1heCkKCQlyZXR1cm4gdHJ1ZTsKCXJldHVybiBmYWxzZTsKfQoKLyogLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tIFVEUCDmlLbljIUga3Byb2Jl" >> /tmp/gv.b64
+          echo "ICovCgovKiB1ZHBfcXVldWVfcmN2X29uZV9za2Ioc3RydWN0IHNvY2sgKnNrLCBzdHJ1Y3Qgc2tfYnVmZiAqc2tiKQogKiDova/kuK3mlq3kuIrkuIvmlofvvJrlj6rlgZrlj5blgLwgKyDnu4TljIUgKyDlub/mkq0gKi8Kc3RhdGljIGludCBndl91ZHBfcHJlKHN0" >> /tmp/gv.b64
+          echo "cnVjdCBrcHJvYmUgKnAsIHN0cnVjdCBwdF9yZWdzICpyZWdzKQp7CglzdHJ1Y3Qgc2tfYnVmZiAqc2tiOwoJdW5zaWduZWQgY2hhciAqZGF0YTsKCXVuc2lnbmVkIGludCBsZW4sIGRsZW4sIGxpbjsKCXUzMiBkYXRhX29mZiA9IDA7Cgl1MTYgc3BvcnQgPSAwLCBk" >> /tmp/gv.b64
+          echo "cG9ydCA9IDA7Cgl1MTYgdWxlbiA9IDA7CgoJLyogcmVnc19nZXRfa2VybmVsX2FyZ3VtZW50KHJlZ3MsIG4pIOWcqCBhcm02NCDkuIrnrYnku7fkuo4gcmVncy0+cmVnc1tuXQoJICog77yI6KeBIGFyY2gvYXJtNjQvaW5jbHVkZS9hc20vcHRyYWNlLmjvvInvvIzk" >> /tmp/gv.b64
+          echo "vYbmjaLmnrbmnoTml7bkuI3nlKjmlLnku6PnoIHjgIIgKi8KCXNrYiA9IChzdHJ1Y3Qgc2tfYnVmZiAqKXJlZ3NfZ2V0X2tlcm5lbF9hcmd1bWVudChyZWdzLCAxKTsKCgkvKiBza2Ig5pys6Lqr5YWI5qCh6aqM77ya5Z2P5oyH6ZKI55u05o6l5Lii77yM5Yir5oqK" >> /tmp/gv.b64
+          echo "5YaF5qC46K+75bSpICovCglpZiAoIXNrYiB8fCAhdmlydF9hZGRyX3ZhbGlkKHNrYikpCgkJcmV0dXJuIDA7CgoJLyog5YGP56e75b+F6aG75Zyo5ZCI55CG6IyD5Zu05YaF77yM5ZCm5YiZ5oyJ6LaK55WM566X77yI6YWN6ZSZ5LiN6IO95oqK5YaF5qC46K+75bSp" >> /tmp/gv.b64
+          echo "77yJICovCgl7CgkJdTMyIG9fbGVuICA9IFJFQURfT05DRShvZmZfbGVuKTsKCQl1MzIgb19kbGVuID0gUkVBRF9PTkNFKG9mZl9kbGVuKTsKCQl1MzIgb19kYXRhID0gUkVBRF9PTkNFKG9mZl9kYXRhKTsKCgkJaWYgKG9fbGVuIDwgc2l6ZW9mKHN0cnVjdCBza19i" >> /tmp/gv.b64
+          echo "dWZmKSAmJiBvX2RsZW4gPCBzaXplb2Yoc3RydWN0IHNrX2J1ZmYpICYmCgkJICAgIG9fZGF0YSA8IHNpemVvZihzdHJ1Y3Qgc2tfYnVmZikgJiYKCQkgICAgb19sZW4gKyBzaXplb2YodW5zaWduZWQgaW50KSA8PSBzaXplb2Yoc3RydWN0IHNrX2J1ZmYpICYmCgkJ" >> /tmp/gv.b64
+          echo "ICAgIG9fZGxlbiArIHNpemVvZih1bnNpZ25lZCBpbnQpIDw9IHNpemVvZihzdHJ1Y3Qgc2tfYnVmZikgJiYKCQkgICAgb19kYXRhICsgc2l6ZW9mKHZvaWQgKikgPD0gc2l6ZW9mKHN0cnVjdCBza19idWZmKSkgewoJCQlsZW4gID0gKih1bnNpZ25lZCBpbnQgKiko" >> /tmp/gv.b64
+          echo "KGNoYXIgKilza2IgKyBvX2xlbik7CgkJCWRsZW4gPSAqKHVuc2lnbmVkIGludCAqKSgoY2hhciAqKXNrYiArIG9fZGxlbik7CgkJCWRhdGFfb2ZmID0gb19kYXRhOwoJCX0gZWxzZSB7CgkJCWF0b21pY19pbmMoJmdfZHJvcCk7CgkJCXJldHVybiAwOwoJCX0KCX0K" >> /tmp/gv.b64
+          echo "CWxpbiA9IChsZW4gPiBkbGVuKSA/IChsZW4gLSBkbGVuKSA6IDA7CglpZiAobGluIDwgOCkgICAgICAgICAgICAgICAgICAgICAgIC8qIOiHs+WwkeimgeacieS4qiBVRFAg5aS0ICovCgkJcmV0dXJuIDA7CgoJZGF0YSA9ICoodW5zaWduZWQgY2hhciAqKikoKGNo" >> /tmp/gv.b64
+          echo "YXIgKilza2IgKyBkYXRhX29mZik7CglpZiAoIWRhdGEgfHwgIXZpcnRfYWRkcl92YWxpZChkYXRhKSkKCQlyZXR1cm4gMDsKCgkvKiDpkqnlnKggdWRwX3F1ZXVlX3Jjdl9vbmVfc2ti77yMZGF0YSDlt7IgcHVsbCDliLDkvKDovpPlsYLvvIznm7TmjqXlsLHmmK8g" >> /tmp/gv.b64
+          echo "dWRwaGRyICovCglzcG9ydCA9IG50b2hzKCoodTE2ICopKGRhdGEgKyAwKSk7CglkcG9ydCA9IG50b2hzKCoodTE2ICopKGRhdGEgKyAyKSk7CgoJaWYgKCFndl9wb3J0X29rKHNwb3J0LCBkcG9ydCkpCgkJcmV0dXJuIDA7CgoJLyog6ZW/5bqm5LiJ6YeN5aS577ya" >> /tmp/gv.b64
+          echo "57q/5oCn5Yy644CBVURQIOWktOWjsOaYjueahOmVv+W6puOAgeS4iumZkOOAggoJICog5YiG54mH5YyFIGxlbi1kbGVuIOWPquimhueblummlueJh++8jOeUqCB1bGVuIOWGjeaUtuS4gOasoeiDvemBv+WFjeWkmuivu+OAgiAqLwoJewoJCXUzMiB0YWtlID0gbGlu" >> /tmp/gv.b64
+          echo "OwoKCQlpZiAobGluID49IDgpIHsKCQkJdWxlbiA9IG50b2hzKCoodTE2ICopKGRhdGEgKyA0KSk7ICAgLyogdWRwaGRyLmxlbiAqLwoJCQlpZiAodWxlbiA+PSA4ICYmIHVsZW4gPCB0YWtlKQoJCQkJdGFrZSA9IHVsZW47CgkJfQoJCWlmICh0YWtlID4gR1ZfTUFY" >> /tmp/gv.b64
+          echo "X1BBWUxPQUQpCgkJCXRha2UgPSBHVl9NQVhfUEFZTE9BRDsKCQlndl9icm9hZGNhc3QoZGF0YSwgdGFrZSwgc3BvcnQsIGRwb3J0LCAwKTsKCX0KCXJldHVybiAwOwp9CgovKiAtLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0t" >> /tmp/gv.b64
+          echo "LS0tLS0g5bin6IqC5ouNIGtwcm9iZSAqLwoKLyogZHJtX2F0b21pY19jb21taXRfdGFpbChzdHJ1Y3QgZHJtX2F0b21pY19zdGF0ZSAqc3RhdGUpCiAqIOi/memHjOaLv+S4jeWIsCBmcmFtZWJ1ZmZlcu+8jOWPquaKiiBzdGF0ZSDmjIfpkojlvZPluKfoioLmi43l" >> /tmp/gv.b64
+          echo "j5Hlh7rljrvvvIznu5nnlKjmiLfmgIHlgZrml7bluo/lj4LogIPjgIIgKi8Kc3RhdGljIGludCBndl9kcm1fcHJlKHN0cnVjdCBrcHJvYmUgKnAsIHN0cnVjdCBwdF9yZWdzICpyZWdzKQp7Cgl1NjQgdGljayA9ICh1NjQpKHVuc2lnbmVkIGxvbmcpcmVnc19nZXRf" >> /tmp/gv.b64
+          echo "a2VybmVsX2FyZ3VtZW50KHJlZ3MsIDApOwoKCWlmICghZ19ubF9zayB8fCAhbmV0bGlua19oYXNfbGlzdGVuZXJzKGdfbmxfc2ssIDEpKQoJCXJldHVybiAwOwoJewoJCS8qIOeUqCA4IOWtl+iKgui9veiNt+aJv+i9vSBzdGF0ZSDmjIfpkojvvIxkaXI9MiDooajn" >> /tmp/gv.b64
+          echo "pLrluKfoioLmi43jgIIKCQkgKiDluKfoioLmi43kuI3nrpfjgIzph4fpm4bliLDnmoTljIXjgI3vvIzpgb/lhY3mioogc2VudCDorqHmlbDlhrLlvpfnnIvkuI3lh7rnnJ/lrp7lkJ7lkJDjgIIgKi8KCQlzdHJ1Y3QgeyB1NjQgc3RhdGU7IH0gcGF5bG9hZCA9IHsg" >> /tmp/gv.b64
+          echo "dGljayB9OwoJCWd2X2Jyb2FkY2FzdF9xdWlldCgmcGF5bG9hZCwgc2l6ZW9mKHBheWxvYWQpLCAwLCAwLCAyKTsKCX0KCXJldHVybiAwOwp9CgovKiAtLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0g6Kem5pG4" >> /tmp/gv.b64
+          echo "5rOo5YWlICovCgpzdGF0aWMgdm9pZCBndl90b3VjaF93b3JrZXIoc3RydWN0IHdvcmtfc3RydWN0ICp3KQp7Cgl1MzIgeCwgeSwgeDIsIHkyLCBtcywgc3RlcCwgaTsKCXVuc2lnbmVkIGxvbmcgZmxhZ3M7CgoJc3Bpbl9sb2NrX2lycXNhdmUoJmdfdG91Y2hfbG9j" >> /tmp/gv.b64
+          echo "aywgZmxhZ3MpOwoJLyogc2NoZWR1bGVfd29yayDmmK/luYLnrYnnmoTvvJrov57nu63kuKTmrKHor7fmsYLlj6rkvJrmjpLkuIDmrKHjgIIKCSAqIOWmguaenOi/meS4gOi9rui3kei1t+adpeaXtiBwZW5kaW5nIOW3suiiq+a4heaOie+8jOivtOaYjuaYr+mHjeWk" >> /tmp/gv.b64
+          echo "jeWUpOmGku+8jOebtOaOpei/lOWbnuOAgiAqLwoJaWYgKCFnX3RvdWNoX3JlcS5wZW5kaW5nKSB7CgkJc3Bpbl91bmxvY2tfaXJxcmVzdG9yZSgmZ190b3VjaF9sb2NrLCBmbGFncyk7CgkJcmV0dXJuOwoJfQoJeCA9IGdfdG91Y2hfcmVxLng7IHkgPSBnX3RvdWNo" >> /tmp/gv.b64
+          echo "X3JlcS55OwoJeDIgPSBnX3RvdWNoX3JlcS54MjsgeTIgPSBnX3RvdWNoX3JlcS55MjsKCW1zID0gZ190b3VjaF9yZXEubXM7CglnX3RvdWNoX3JlcS5wZW5kaW5nID0gZmFsc2U7CglzcGluX3VubG9ja19pcnFyZXN0b3JlKCZnX3RvdWNoX2xvY2ssIGZsYWdzKTsK" >> /tmp/gv.b64
+          echo "CglpZiAoIWdfdG91Y2ggfHwgIW1zKQoJCXJldHVybjsKCWlmIChtcyA+IDIwMDApCgkJbXMgPSAyMDAwOwoKCS8qIE1UIHByb3RvY29sIELvvJrmjInkuIsgKi8KCWlucHV0X2V2ZW50KGdfdG91Y2gsIEVWX0FCUywgQUJTX01UX1NMT1QsIDApOwoJaW5wdXRfZXZl" >> /tmp/gv.b64
+          echo "bnQoZ190b3VjaCwgRVZfQUJTLCBBQlNfTVRfVFJBQ0tJTkdfSUQsIDEpOwoJaW5wdXRfZXZlbnQoZ190b3VjaCwgRVZfQUJTLCBBQlNfTVRfUE9TSVRJT05fWCwgeCk7CglpbnB1dF9ldmVudChnX3RvdWNoLCBFVl9BQlMsIEFCU19NVF9QT1NJVElPTl9ZLCB5KTsK" >> /tmp/gv.b64
+          echo "CWlucHV0X2V2ZW50KGdfdG91Y2gsIEVWX1NZTiwgU1lOX1JFUE9SVCwgMCk7CgoJLyog5YiG5q615o+S5YC877yM6K6p5byV5pOO55yL5Yiw6L+e57ut6L2o6L+56ICM5LiN5piv556s56e7ICovCglzdGVwID0gbXMgLyA4OwoJaWYgKCFzdGVwKQoJCXN0ZXAgPSAx" >> /tmp/gv.b64
+          echo "OwoJewoJCS8qIOacieespuWPt+aPkuWAvO+8muW+gOW3pi/lvoDkuIrmu5Hml7YgeDI8eO+8jOaXoOespuWPt+S8muS4i+a6ouaIkOWkqeaWh+aVsOWtlyAqLwoJCXMzMiBzeCA9IChzMzIpeCwgc3kgPSAoczMyKXk7CgkJczMyIGR4ID0gKHMzMil4MiAtIHN4LCBk" >> /tmp/gv.b64
+          echo "eSA9IChzMzIpeTIgLSBzeTsKCgkJZm9yIChpID0gMTsgaSA8PSA4ICYmIChkeCB8fCBkeSk7IGkrKykgewoJCQlzMzIgY3ggPSBzeCArIGR4ICogKHMzMilpIC8gODsKCQkJczMyIGN5ID0gc3kgKyBkeSAqIChzMzIpaSAvIDg7CgkJCW1zbGVlcChzdGVwKTsKCQkJ" >> /tmp/gv.b64
+          echo "aW5wdXRfZXZlbnQoZ190b3VjaCwgRVZfQUJTLCBBQlNfTVRfUE9TSVRJT05fWCwgY3gpOwoJCQlpbnB1dF9ldmVudChnX3RvdWNoLCBFVl9BQlMsIEFCU19NVF9QT1NJVElPTl9ZLCBjeSk7CgkJCWlucHV0X2V2ZW50KGdfdG91Y2gsIEVWX1NZTiwgU1lOX1JFUE9S" >> /tmp/gv.b64
+          echo "VCwgMCk7CgkJfQoJfQoKCS8qIOaKrOi1tyAqLwoJaW5wdXRfZXZlbnQoZ190b3VjaCwgRVZfQUJTLCBBQlNfTVRfVFJBQ0tJTkdfSUQsIC0xKTsKCWlucHV0X2V2ZW50KGdfdG91Y2gsIEVWX1NZTiwgU1lOX1JFUE9SVCwgMCk7CgoJYXRvbWljX2luYygmZ190b3Vj" >> /tmp/gv.b64
+          echo "aGVkKTsKfQoKLyog5oyJ5ZCN5a2X5om+IGlucHV0IOiuvuWkh++8iOmBjeWOhiBpbnB1dF9jbGFzcyDnmoTorr7lpIfpk77vvIkgKi8KZXh0ZXJuIHN0cnVjdCBjbGFzcyBpbnB1dF9jbGFzczsKc3RhdGljIGludCBndl9tYXRjaF9uYW1lKHN0cnVjdCBkZXZpY2Ug" >> /tmp/gv.b64
+          echo "KmRldiwgY29uc3Qgdm9pZCAqZGF0YSkKewoJcmV0dXJuIGRldl9uYW1lKGRldikgJiYgIXN0cmNtcChkZXZfbmFtZShkZXYpLCAoY29uc3QgY2hhciAqKWRhdGEpOwp9CgpzdGF0aWMgaW50IGd2X2JpbmRfdG91Y2goY29uc3QgY2hhciAqbmFtZSkKewoJc3RydWN0" >> /tmp/gv.b64
+          echo "IGRldmljZSAqZGV2OwoJc3RydWN0IGlucHV0X2RldiAqaWRldjsKCglpZiAoIW5hbWUgfHwgISpuYW1lKQoJCXJldHVybiAtRUlOVkFMOwoKCWRldiA9IGNsYXNzX2ZpbmRfZGV2aWNlKCZpbnB1dF9jbGFzcywgTlVMTCwgbmFtZSwgZ3ZfbWF0Y2hfbmFtZSk7Cglp" >> /tmp/gv.b64
+          echo "ZiAoIWRldikKCQlyZXR1cm4gLUVOT0RFVjsKCglpZGV2ID0gdG9faW5wdXRfZGV2KGRldik7CglpZiAoIWlkZXYpCgkJcmV0dXJuIC1FTk9ERVY7CgoJLyogY2xhc3NfZmluZF9kZXZpY2UoKSDov5Tlm57ml7blt7LluKbkuIDkuKrlvJXnlKjjgILmlLnnlKggaW5w" >> /tmp/gv.b64
+          echo "dXRfZGV2IOeahOaIkOWvueaOpeWPo++8jAoJICog5LiN6KaB6Ieq5bex5ou/5YaF5bWM55qEICZkZXYtPmRldiDljrsgcHV077yI6YKj5pivIHN0cnVjdCBkZXZpY2Ug5bGC55qE6K+t5LmJ77yJ44CCICovCglpZiAoZ190b3VjaCAmJiBnX3RvdWNoICE9IGlkZXYp" >> /tmp/gv.b64
+          echo "CgkJaW5wdXRfcHV0X2RldmljZShnX3RvdWNoKTsKCglnX3RvdWNoID0gaW5wdXRfZ2V0X2RldmljZShpZGV2KTsKCWd2X2RiZygidG91Y2ggYm91bmQgdG8gJXNcbiIsIG5hbWUpOwoJcmV0dXJuIDA7Cn0KCi8qIC0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0t" >> /tmp/gv.b64
+          echo "LS0tLS0tLS0tLS0tLS0tLS0tLS0gbmV0bGluayDlkb3ku6TlpITnkIYgKi8KCnN0YXRpYyB2b2lkIGd2X2hhbmRsZV9jbWQoY29uc3Qgc3RydWN0IGd2X2hkciAqaCkKewoJaWYgKGgtPm1hZ2ljICE9IEdWX01BR0lDKQoJCXJldHVybjsKCglzd2l0Y2ggKGgtPmNt" >> /tmp/gv.b64
+          echo "ZCkgewoJY2FzZSBHVl9DTURfU0VUX09GRjoKCQlpZiAoaC0+YVswXSAmJiBoLT5hWzFdICYmIGgtPmFbMl0pIHsKCQkJV1JJVEVfT05DRShvZmZfbGVuLCAgaC0+YVswXSk7CgkJCVdSSVRFX09OQ0Uob2ZmX2RsZW4sIGgtPmFbMV0pOwoJCQlXUklURV9PTkNFKG9m" >> /tmp/gv.b64
+          echo "Zl9kYXRhLCBoLT5hWzJdKTsKCQkJZ3ZfZGJnKCJvZmZzZXRzIHNldDogbGVuPSV1IGRsZW49JXUgZGF0YT0ldVxuIiwKCQkJICAgICAgIG9mZl9sZW4sIG9mZl9kbGVuLCBvZmZfZGF0YSk7CgkJfQoJCWJyZWFrOwoKCWNhc2UgR1ZfQ01EX1NFVF9QT1JUOgoJCVdS" >> /tmp/gv.b64
+          echo "SVRFX09OQ0UocG9ydF9taW4sICh1MTYpaC0+YVswXSk7CgkJV1JJVEVfT05DRShwb3J0X21heCwgKHUxNiloLT5hWzFdKTsKCQlndl9kYmcoInBvcnQgZmlsdGVyOiAldS4uJXVcbiIsIHBvcnRfbWluLCBwb3J0X21heCk7CgkJYnJlYWs7CgoJY2FzZSBHVl9DTURf" >> /tmp/gv.b64
+          echo "QklORDogewoJCWNoYXIgbmFtZVtzaXplb2YoaC0+c3RyKSArIDFdOwoJCW1lbWNweShuYW1lLCBoLT5zdHIsIHNpemVvZihoLT5zdHIpKTsKCQluYW1lW3NpemVvZihoLT5zdHIpXSA9IDA7CgkJZ3ZfYmluZF90b3VjaChuYW1lKTsKCQlicmVhazsKCX0KCgljYXNl" >> /tmp/gv.b64
+          echo "IEdWX0NNRF9UT1VDSDogewoJCXVuc2lnbmVkIGxvbmcgZmxhZ3M7CgkJc3Bpbl9sb2NrX2lycXNhdmUoJmdfdG91Y2hfbG9jaywgZmxhZ3MpOwoJCWdfdG91Y2hfcmVxLnggID0gaC0+YVswXTsKCQlnX3RvdWNoX3JlcS55ICA9IGgtPmFbMV07CgkJZ190b3VjaF9y" >> /tmp/gv.b64
+          echo "ZXEueDIgPSBoLT5hWzJdOwoJCWdfdG91Y2hfcmVxLnkyID0gaC0+YVszXTsKCQlnX3RvdWNoX3JlcS5tcyA9IGgtPmFbNF07CgkJZ190b3VjaF9yZXEucGVuZGluZyA9IHRydWU7CgkJc3Bpbl91bmxvY2tfaXJxcmVzdG9yZSgmZ190b3VjaF9sb2NrLCBmbGFncyk7" >> /tmp/gv.b64
+          echo "CgkJc2NoZWR1bGVfd29yaygmZ190b3VjaF93b3JrKTsKCQlicmVhazsKCX0KCgljYXNlIEdWX0NNRF9TRVRfREVCVUc6CgkJV1JJVEVfT05DRShndl9kZWJ1ZywgaC0+YVswXSAhPSAwKTsKCQlicmVhazsKCgljYXNlIEdWX0NNRF9TVEFUUzogewoJCXN0cnVjdCBn" >> /tmp/gv.b64
+          echo "dl9zdGF0cyBzdCA9IHsKCQkJLnNlbnQgICAgPSAodTMyKWF0b21pY19yZWFkKCZnX3NlbnQpLAoJCQkuZHJvcCAgICA9ICh1MzIpYXRvbWljX3JlYWQoJmdfZHJvcCksCgkJCS50b3VjaGVkID0gKHUzMilhdG9taWNfcmVhZCgmZ190b3VjaGVkKSwKCQkJLmJvdW5k" >> /tmp/gv.b64
+          echo "ICAgPSAwLAoJCX07CgkJaWYgKGdfbmxfc2sgJiYgbmV0bGlua19oYXNfbGlzdGVuZXJzKGdfbmxfc2ssIDEpKQoJCQlzdC5ib3VuZCB8PSAxOwoJCWlmIChnX3RvdWNoKQoJCQlzdC5ib3VuZCB8PSAyOwoJCWd2X2Jyb2FkY2FzdCgmc3QsIHNpemVvZihzdCksIDAs" >> /tmp/gv.b64
+          echo "IDAsIDMpOwoJCWJyZWFrOwoJfQoKCWRlZmF1bHQ6CgkJYnJlYWs7Cgl9Cn0KCi8qIOeUqOaIt+aAgeWPkeadpeeahOWRveS7pOi1sOi/memHjCAqLwpzdGF0aWMgdm9pZCBndl9ubF9pbnB1dChzdHJ1Y3Qgc2tfYnVmZiAqc2tiKQp7CglzdHJ1Y3Qgbmxtc2doZHIg" >> /tmp/gv.b64
+          echo "Km5saDsKCXUzMiBsZW47CgoJaWYgKCFza2IpCgkJcmV0dXJuOwoJbmxoID0gbmxtc2dfaGRyKHNrYik7CglsZW4gPSBubGgtPm5sbXNnX2xlbjsKCglpZiAobGVuID49IHNpemVvZigqbmxoKSArIHNpemVvZihzdHJ1Y3QgZ3ZfaGRyKSAmJgoJICAgIHNrYi0+bGVu" >> /tmp/gv.b64
+          echo "ID49IHNpemVvZigqbmxoKSArIHNpemVvZihzdHJ1Y3QgZ3ZfaGRyKSkgewoJCWd2X2hhbmRsZV9jbWQoKGNvbnN0IHN0cnVjdCBndl9oZHIgKilubG1zZ19kYXRhKG5saCkpOwoJfQoJa2ZyZWVfc2tiKHNrYik7Cn0KCi8qIC0tLS0tLS0tLS0tLS0tLS0tLS0tLS0t" >> /tmp/gv.b64
+          echo "LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0g55Sf5ZG95ZGo5pyfICovCgpzdGF0aWMgaW50IF9faW5pdCBndl9pbml0KHZvaWQpCnsKCXN0cnVjdCBuZXRsaW5rX2tlcm5lbF9jZmcgY2ZnID0gewoJCS5pbnB1dCAgPSBndl9ubF9pbnB1dCwK" >> /tmp/gv.b64
+          echo "CQkuZ3JvdXBzID0gMSwgICAgICAgICAgICAgIC8qIOWFs+mUru+8muS4jee7mee7hO+8jOeUqOaIt+aAgSBiaW5kIOe7hCAxIOS8miBFSU5WQUwgKi8KCX07CglpbnQgcmM7CgoJZ19ubF9zayA9IG5ldGxpbmtfa2VybmVsX2NyZWF0ZSgmaW5pdF9uZXQsIGd2X3By" >> /tmp/gv.b64
+          echo "b3RvLCAmY2ZnKTsKCWlmICghZ19ubF9zaykgewoJCXByX2VycigiZ3Y6IG5ldGxpbmsgY3JlYXRlIGZhaWxlZCAocHJvdG8gJWQpXG4iLCBndl9wcm90byk7CgkJcmV0dXJuIC1FTk9NRU07Cgl9CgoJSU5JVF9XT1JLKCZnX3RvdWNoX3dvcmssIGd2X3RvdWNoX3dv" >> /tmp/gv.b64
+          echo "cmtlcik7CgoJa3BfdWRwLnN5bWJvbF9uYW1lID0gInVkcF9xdWV1ZV9yY3Zfb25lX3NrYiI7CglrcF91ZHAucHJlX2hhbmRsZXIgPSBndl91ZHBfcHJlOwoJcmMgPSByZWdpc3Rlcl9rcHJvYmUoJmtwX3VkcCk7CglpZiAocmMpIHsKCQlrcF91ZHAuc3ltYm9sX25h" >> /tmp/gv.b64
+          echo "bWUgPSAidWRwX3F1ZXVlX3Jjdl9za2IiOwoJCXJjID0gcmVnaXN0ZXJfa3Byb2JlKCZrcF91ZHApOwoJfQoJaWYgKHJjKQoJCWd2X2RiZygidWRwIGtwcm9iZSBmYWlsZWQ6ICVkXG4iLCByYyk7CgoJa3BfZHJtLnN5bWJvbF9uYW1lID0gImRybV9hdG9taWNfY29t" >> /tmp/gv.b64
+          echo "bWl0X3RhaWwiOwoJa3BfZHJtLnByZV9oYW5kbGVyID0gZ3ZfZHJtX3ByZTsKCXJjID0gcmVnaXN0ZXJfa3Byb2JlKCZrcF9kcm0pOwoJaWYgKHJjKQoJCWd2X2RiZygiZHJtIGtwcm9iZSBmYWlsZWQ6ICVkXG4iLCByYyk7CgoJZ3ZfZGJnKCJ1cCwgcHJvdG89JWQg" >> /tmp/gv.b64
+          echo "b2ZmPSV1LyV1LyV1XG4iLCBndl9wcm90bywgb2ZmX2xlbiwgb2ZmX2RsZW4sIG9mZl9kYXRhKTsKCXJldHVybiAwOwp9CgpzdGF0aWMgdm9pZCBfX2V4aXQgZ3ZfZXhpdCh2b2lkKQp7Cgl1bnJlZ2lzdGVyX2twcm9iZSgma3BfdWRwKTsKCXVucmVnaXN0ZXJfa3By" >> /tmp/gv.b64
+          echo "b2JlKCZrcF9kcm0pOwoJY2FuY2VsX3dvcmtfc3luYygmZ190b3VjaF93b3JrKTsKCWlmIChnX3RvdWNoKSB7CgkJaW5wdXRfcHV0X2RldmljZShnX3RvdWNoKTsKCQlnX3RvdWNoID0gTlVMTDsKCX0KCWlmIChnX25sX3NrKSB7CgkJbmV0bGlua19rZXJuZWxfcmVs" >> /tmp/gv.b64
+          echo "ZWFzZShnX25sX3NrKTsKCQlnX25sX3NrID0gTlVMTDsKCX0KCWd2X2RiZygiZG93blxuIik7Cn0KCm1vZHVsZV9pbml0KGd2X2luaXQpOwptb2R1bGVfZXhpdChndl9leGl0KTsKTU9EVUxFX0xJQ0VOU0UoIkdQTCIpOwpNT0RVTEVfQVVUSE9SKCJZRyIpOwpNT0RV" >> /tmp/gv.b64
+          echo "TEVfREVTQ1JJUFRJT04oImd2IGtlcm5lbCB1ZHAgY29sbGVjdG9yIik7Cg==" >> /tmp/gv.b64
+          echo "aW1wb3J0IHJlLCBiYXNlNjQsIHN5cwpwID0gJ2tlcm5lbC9NYWtlZmlsZScKcyA9IG9wZW4ocCkucmVhZCgpCmlmICdndi5vJyBub3QgaW4gczoKICAgIHMgPSByZS5zdWIocideKG9iai15XHMqOj89XHMqKScsIHInXDFndi5vICcsIHMsIGNvdW50PTEsIGZsYWdz" >> /tmp/inj.b64
+          echo "PXJlLk0pCiAgICBvcGVuKHAsICd3Jykud3JpdGUocykKcHJpbnQoJ2d2Lm8g5oyC5YWlOicsICdndi5vJyBpbiBvcGVuKHApLnJlYWQoKSkK" >> /tmp/inj.b64
+          base64 -d /tmp/gv.b64 > /tmp/gv.c
+          base64 -d /tmp/inj.b64 > /tmp/inject.py
+          SRC="$GITHUB_WORKSPACE/kernel_workspace/common"
+          cp /tmp/gv.c "$SRC/kernel/gv.c"
+          cd "$SRC"
+          python3 /tmp/inject.py
+          grep -n "gv.o" kernel/Makefile | head -2
+          wc -l kernel/gv.c
+
+      - name: 添加KernelSU
+        id: ksu_version
+        run: |
+          # 进入内核工作目录
+          cd kernel_workspace
+          if [[ ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
+            echo "正在配置BakaSU（由于SukiSU长期未维护无法正常编译，且BakaSU兼容sukisu管理器，故SukiSU源码仓库已重定向为bakasu）..."
+            curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh" | bash -s main
+            echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%@cctv18"' >> ./common/arch/arm64/configs/gki_defconfig
+            cd ./KernelSU
+            # 生成自定义版本号（基于提交计数）, 失败时使用 114514
+            KSU_VERSION=$(expr $(git rev-list --count main) + 30700 2>/dev/null || echo 114514)
+            # 存储版本号到 GitHub 环境变量
+            echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
+            echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
+          elif [[ ${{ github.event.inputs.ksu_type }} == "sukisu" ]]; then
+            echo "正在配置 SukiSU Nova（builtin 分支）..."
+            curl -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" | bash -s builtin
+            echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%@cctv18"' >> ./common/arch/arm64/configs/gki_defconfig
+            cd ./KernelSU
+            KSU_VERSION=${{ env.SUKISU_CI_VERSION }}
+            KSU_UAPI_VERSION=${{ env.SUKISU_CI_UAPI }}
+            echo "KSUVER=${KSU_VERSION}-${KSU_UAPI_VERSION}" >> $GITHUB_ENV
+            echo "ksuver=${KSU_VERSION}-${KSU_UAPI_VERSION}" >> $GITHUB_OUTPUT
+          elif [[ ${{ github.event.inputs.ksu_type }} == "ksunext" ]]; then
+            echo "正在配置KernelSU Next..."
+            curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/refs/heads/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
+            cd KernelSU-Next
+            rm -rf .git
+            KSU_VERSION=$(expr $(curl -sI "https://api.github.com/repos/pershoot/KernelSU-Next/commits?sha=dev&per_page=1" | grep -i "link:" | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p') "+" 30000)
+            echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
+            echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
+            sed -i "s/KSU_VERSION_FALLBACK := 1/KSU_VERSION_FALLBACK := $KSU_VERSION/g" kernel/Kbuild
+            KSU_GIT_TAG=$(curl -sL "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/tags" | grep -o '"name": *"[^"]*"' | head -n 1 | sed 's/"name": "//;s/"//')
+            sed -i "s/KSU_VERSION_TAG_FALLBACK := v0.0.1/KSU_VERSION_TAG_FALLBACK := $KSU_GIT_TAG/g" kernel/Kbuild
+            #为KernelSU Next添加WildKSU管理器支持
+            cd ../common/drivers/kernelsu
+            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/apk_sign.patch
+            patch -p2 -N -F 3 < apk_sign.patch || true
+          elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
+            echo "正在配置原版 KernelSU (tiann/KernelSU)..."
+            curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/refs/heads/main/kernel/setup.sh" | bash -s main
+            cd ./KernelSU
+            KSU_VERSION=$(expr $(curl -sI "https://api.github.com/repos/tiann/KernelSU/commits?sha=main&per_page=1" | grep -i "link:" | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p') "+" 30000)
+            echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
+            echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
+            sed -i "s/DKSU_VERSION=16/DKSU_VERSION=${KSU_VERSION}/" kernel/Kbuild
+          else
+            echo "已选择无内置KernelSU模式，跳过KernelSU配置..."
+          fi
+
+      - name: 修复 SELinux 隐藏兼容性（fix-selinux-hide）
+        if: inputs.ksu_type == 'sukisu'
+        run: |
+          cd kernel_workspace/..
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/refs/heads/$GITHUB_REF_NAME/lib/fix-selinux-hide.sh" -o /tmp/fix-selinux-hide.sh
+          bash /tmp/fix-selinux-hide.sh kernel_workspace || true
+
+      - name: 固定 SukiSU Nova 版本号
+        if: inputs.ksu_type == 'sukisu'
+        run: |
+          cd kernel_workspace
+          python3 - <<'PY'
+          import os, re
+          for p in ('common/drivers/kernelsu/Kbuild', 'common/drivers/kernelsu/Makefile'):
+              if os.path.exists(p):
+                  s = open(p).read()
+                  s = re.sub(r'^KSU_VERSION\s*:=.*$', 'KSU_VERSION := 35134', s, flags=re.M)
+                  open(p, 'w').write(s)
+          PY
+          grep -Rn '^KSU_VERSION' common/drivers/kernelsu/Kbuild common/drivers/kernelsu/Makefile 2>/dev/null | head || true
+
+      - name: 修正 AVC 兼容探测（对齐内核真实签名）
+        if: inputs.ksu_type == 'sukisu'
+        run: |
+          cd kernel_workspace
+          f=common/drivers/kernelsu/kbuild-config/compat.mk
+          if [ ! -f "$f" ]; then
+            echo "::error::找不到 $f"
+            exit 1
+          fi
+          echo "修改前："
+          grep -n 'KSU_COMPAT_HAS_SELINUX_STATE' "$f" || true
+          python3 - <<'PY'
+          p = 'common/drivers/kernelsu/kbuild-config/compat.mk'
+          s = open(p).read()
+          old = 'grep -q "struct selinux_state " $(srctree)/security/selinux/include/security.h'
+          new = r'grep -q "struct selinux_state \*state, u32 ssid" $(srctree)/security/selinux/include/avc.h'
+          if old in s:
+              s = s.replace(old, new, 1)
+              open(p, 'w').write(s)
+              print('compat probe updated: state struct presence -> real avc_has_perm signature')
+          elif new in s:
+              print('compat probe already updated')
+          else:
+              raise SystemExit('compat probe pattern not found')
+          PY
+          echo "修改后："
+          grep -n 'KSU_COMPAT_HAS_SELINUX_STATE' "$f" || true
+
+      - name: 启用 Seccomp 过滤模式
+        run: |
+          cd kernel_workspace
+          f=./common/arch/arm64/configs/gki_defconfig
+          sed -i '/^CONFIG_SECCOMP=/d; /^# CONFIG_SECCOMP is not set/d' "$f"
+          sed -i '/^CONFIG_SECCOMP_FILTER=/d; /^# CONFIG_SECCOMP_FILTER is not set/d' "$f"
+          echo "CONFIG_SECCOMP=y" >> "$f"
+          echo "CONFIG_SECCOMP_FILTER=y" >> "$f"
+          grep -nE '^CONFIG_SECCOMP(_FILTER)?=' "$f"
+
+      - name: 应用 KernelSU & SUSFS 补丁
+        if: inputs.susfs_enable
+        run: |
+          cd kernel_workspace
+          if [[ ${{ github.event.inputs.ksu_type }} != "none" ]]; then
+            echo "正在添加susfs补丁..."
+            git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}
+            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
+            cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch ./common/
+            cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
+            cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
+            cd ./common
+            patch -p1 -F 3 < 50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch || true
+            patch -p1 -N -F 3 < 69_hide_stuff.patch || true
+            cd ..
+          else
+            echo "已选择无内置KernelSU模式，跳过susfs配置..."
+          fi
+          if [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
+            echo "正在为原版 KernelSU (tiann/KernelSU)添加补丁..."
+            cp ./susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ./KernelSU/
+            cd ./KernelSU
+            patch -p1 -F 3 < 10_enable_susfs_for_ksu.patch || true
+          fi
+          
+      - name: 应用lz4 1.10.0 & zstd 1.5.7补丁
+        if: inputs.lz4_enable
+        run: |
+          echo "正在添加lz4 1.10.0 & zstd 1.5.7补丁…"
+          cd kernel_workspace
+          git clone --depth=1 https://github.com/$GITHUB_REPOSITORY.git -b $GITHUB_REF_NAME $GITHUB_ACTOR
+          cp ./$GITHUB_ACTOR/zram_patch/001-lz4.patch ./common/
+          cp ./$GITHUB_ACTOR/zram_patch/001-lz4-clearMake.patch ./common/
+          cp ./$GITHUB_ACTOR/zram_patch/lz4armv8.S ./common/lib
+          cp ./$GITHUB_ACTOR/zram_patch/002-zstd.patch ./common/
+          cd ./common
+          git apply -p1 < 001-lz4.patch || true
+          git apply -p1 < 001-lz4-clearMake.patch || true
+          patch -p1 -F 3 < 002-zstd.patch || true
+
+      - name: 应用 lz4kd 补丁
+        if: inputs.lz4kd_enable
+        run: |
+          echo "正在添加lz4kd补丁…"
+          cd kernel_workspace
+          if [ ! -d "SukiSU_patch" ]; then
+            git clone --depth=1 https://github.com/ShirkNeko/SukiSU_patch.git
+          fi
+          cd common
+          cp -r ../SukiSU_patch/other/zram/lz4k/include/linux/* ./include/linux/
+          cp -r ../SukiSU_patch/other/zram/lz4k/lib/* ./lib
+          cp -r ../SukiSU_patch/other/zram/lz4k/crypto/* ./crypto
+          cp ../SukiSU_patch/other/zram/zram_patch/${{ env.KERNEL_VERSION }}/lz4kd.patch ./
+          patch -p1 -F 3 < lz4kd.patch || true
+          
+      - name: 添加SUSFS 配置项
+        if: inputs.susfs_enable
+        run: |
+          cd kernel_workspace
+          echo "CONFIG_KSU_SUSFS=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_SUS_PATH=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_SUS_KSTAT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_TRY_UMOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_SUS_MAP=y" >> ./common/arch/arm64/configs/gki_defconfig
+          
+      - name: 添加 KSU & 其他配置项
+        run: |
+          cd kernel_workspace
+          echo "CONFIG_KSU=y" >> ./common/arch/arm64/configs/gki_defconfig
+          if [[ "${{ github.event.inputs.susfs_enable }}" == "false" ]]; then
+            echo "CONFIG_KSU_SUSFS=n" >> ./common/arch/arm64/configs/gki_defconfig
+          fi
+          #添加对 Mountify (backslashxx/mountify) 模块的支持
+          echo "CONFIG_TMPFS_XATTR=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_TMPFS_POSIX_ACL=y" >> ./common/arch/arm64/configs/gki_defconfig
+          if [[ "${{ github.event.inputs.lz4kd_enable }}" == "true" ]]; then
+            echo "CONFIG_ZSMALLOC=y" >> ./common/arch/arm64/configs/gki_defconfig
+            echo "CONFIG_CRYPTO_LZ4HC=y" >> ./common/arch/arm64/configs/gki_defconfig
+            echo "CONFIG_CRYPTO_LZ4K=y" >> ./common/arch/arm64/configs/gki_defconfig
+            echo "CONFIG_CRYPTO_LZ4KD=y" >> ./common/arch/arm64/configs/gki_defconfig
+            echo "CONFIG_CRYPTO_842=y" >> ./common/arch/arm64/configs/gki_defconfig
+          fi
+          # 开启O2编译优化配置
+          echo "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y" >> ./common/arch/arm64/configs/gki_defconfig
+          #禁用 defconfig 检查
+          sed -i 's/check_defconfig//' ./common/build.config.gki
+          #跳过将uapi标准头安装到 usr/include 目录的不必要操作，节省编译时间
+          echo "CONFIG_HEADERS_INSTALL=n" >> ./common/arch/arm64/configs/gki_defconfig
+          # 应用 CVE_2026_43499 修复补丁
+          cd common
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/cve-2026-43499-rtmutex-6.6.patch
+          patch -p1 -F 3 < cve-2026-43499-rtmutex-6.6.patch
+          
+      - name: 启用网络功能增强优化配置
+        if: inputs.better_net
+        run: |
+          cd kernel_workspace
+          #开启增强 Netfilter 防火墙扩展模块,支持基于地址类型的匹配规则,启用 IP 集合支持,提高防火墙规则灵活性,支持更复杂的流量过滤策略
+          echo "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_NETFILTER_XT_SET=y" >> ./common/arch/arm64/configs/gki_defconfig
+          #启用 IP 集框架及其多种数据结构实现,提供高效的大规模 IP 地址管理,提高防火墙规则处理效率,减少内存占用
+          echo "CONFIG_IP_SET=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_MAX=65534" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_BITMAP_IP=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_BITMAP_IPMAC=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_BITMAP_PORT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_HASH_IP=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_HASH_IPMARK=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_HASH_IPPORT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_HASH_IPPORTIP=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_HASH_IPPORTNET=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_HASH_IPMAC=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_HASH_MAC=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_HASH_NETPORTNET=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_HASH_NET=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_HASH_NETNET=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_HASH_NETPORT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_HASH_NETIFACE=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_SET_LIST_SET=y" >> ./common/arch/arm64/configs/gki_defconfig
+          #启用 IPv6 网络地址转换
+          echo "CONFIG_IP6_NF_NAT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP6_NF_TARGET_MASQUERADE=y" >> ./common/arch/arm64/configs/gki_defconfig
+          #由于部分机型的vintf兼容性检测规则，在开启CONFIG_IP6_NF_NAT后开机会出现"您的设备内部出现了问题。请联系您的设备制造商了解详情。"的提示，故添加一个配置修复补丁，在编译内核时隐藏CONFIG_IP6_NF_NAT=y但不影响对应功能编译
+          cd common
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/config.patch
+          patch -p1 -F 3 < config.patch || true
+
+      - name: 添加 BBR 等一系列拥塞控制算法
+        run: |
+          if [[ "${{ github.event.inputs.bbr_enable }}" != "false" ]]; then
+            echo "正在添加BBR等拥塞控制算法..."
+            cd kernel_workspace
+            #开启TCP拥塞控制算法控制器（必需）
+            echo "CONFIG_TCP_CONG_ADVANCED=y" >> ./common/arch/arm64/configs/gki_defconfig
+            ################################################################################################################################
+            # BBR：基于链路容量的代表拥塞控制算法，不再使用丢包、延时等信号去衡量拥塞是否发生，而是直接对网络建模来应对、避免真实的网络拥塞；
+            # 具有高吞吐、低延迟、抗丢包的特点，但在手机上使用时由于持续探测带宽/RTT、高频计算与发包增加 CPU 和射频模块功耗，会增加耗电及发热；
+            # 且移动基站缓冲区深度通常较小（~50ms），BBR 的带宽探测阶段（ProbeRTT）过度降窗可能导致吞吐量骤降，且网络切换（WiFi→5G）时需重新
+            # 探测参数，反而增加延迟或导致速率振荡（短暂卡顿），且存在 RTT 不公平性，与基于丢包的流竞争时可能过于强势，在混合网络环境中
+            #（如 BBR + CUBIC 共存），BBR 会抢占更多其他软件的带宽，降低其他应用的公平性（如后台软件更新影响前台视频播放）。
+            # 因此，虽然BBR可以显著减少排队延迟，抗丢包能力强，带宽利用率高，但由于其会增加耗电，且易导致网络速率波动，故安卓系统默认不使用
+            # BBR拥塞算法，而是使用在吞吐量、稳定性、兼容性、能效之间取得最佳平衡的CUBIC算法。在开启BBR前，请考虑自己是否真的有使用BBR的必要。
+            ################################################################################################################################
+            echo "CONFIG_TCP_CONG_BBR=y" >> ./common/arch/arm64/configs/gki_defconfig
+            #CUBIC：安卓的默认TCP拥塞控制算法，在吞吐量、稳定性、兼容性、能效之间取得最佳平衡，具有高兼容性与公平性、抗网络波动性强、低计算开销的特点，是绝大部分移动场景的优先选择
+            echo "CONFIG_TCP_CONG_CUBIC=y" >> ./common/arch/arm64/configs/gki_defconfig
+            #VEGAS：基于时延的拥塞控制算法之一，将回路响应时间（Round Trip Time，RTT）增加视为出现拥塞，增加时增大拥塞窗口，减小时减小拥塞窗口
+            echo "CONFIG_TCP_CONG_VEGAS=y" >> ./common/arch/arm64/configs/gki_defconfig
+            #New Vegas：Vegas 算法的改进版，优化了 RTT 测量和竞争公平性，可以更准确地检测拥塞，与 Reno/CUBIC 共存能力提升
+            echo "CONFIG_TCP_CONG_NV=y" >> ./common/arch/arm64/configs/gki_defconfig
+            #Westwood+：基于带宽估计（ACK 到达率）动态设置拥塞窗口和慢启动阈值；快速恢复，适合无线网络（区分拥塞丢包与无线丢包）
+            echo "CONFIG_TCP_CONG_WESTWOOD=y" >> ./common/arch/arm64/configs/gki_defconfig
+            #HTCP：一种基于损失的算法，使用 AIMD 来控制拥塞窗口，根据 RTT 动态调整增长因子，结合延迟和丢包信号，针对高延迟的高速网络进行优化
+            echo "CONFIG_TCP_CONG_HTCP=y" >> ./common/arch/arm64/configs/gki_defconfig
+            #brutal：一种通过主动探测 + 激进抢占最大化吞吐量的拥塞算法，无拥塞窗口上限，轻度丢包（<20%）不降窗，避免类似 BBR 的 ProbeRTT 阶段，
+            #持续维持高发送速率，与 Reno/CUBIC 共存时，Brutal 可通过高频发包抢占 90%+ 带宽，适用于高丢包弱网环境（如公共 Wi-Fi、蜂窝网络）及
+            #直播推流、云游戏上行链路等需优先保证吞吐量而非延迟敏感的场景，提升弱网吞吐性能，对抗运营商 QoS 限速。但由于TCP Brutal 仅在应用程序
+            #对每个 TCP 连接设置带宽参数之后才能正常工作，绝大部分安卓应用都不支持该操作，故请勿将 TCP Brutal 设置成默认拥塞控制算法。
+            echo "CONFIG_TCP_CONG_BRUTAL=y" >> ./common/arch/arm64/configs/gki_defconfig
+            if [[ "${{ github.event.inputs.bbr_enable }}" == "default" ]]; then
+              echo "正在将BBR设为默认拥塞控制算法..."
+              echo "CONFIG_DEFAULT_TCP_CONG=bbr" >> ./common/arch/arm64/configs/gki_defconfig
+            else
+              echo "CONFIG_DEFAULT_TCP_CONG=cubic" >> ./common/arch/arm64/configs/gki_defconfig
+            fi
+          fi
+
+      - name: 启用 Droidspaces 容器支持
+        run: |
+          if [[ "${{ github.event.inputs.droidspaces_enable }}" != "false" ]]; then
+            echo "正在启用 Droidspaces 容器支持..."
+            cd kernel_workspace/common
+            # 应用 Droidspaces 容器必须补丁
+            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/fix_sysvipc_kabi_6_7_8.patch
+            patch -p1 -F 3 < fix_sysvipc_kabi_6_7_8.patch || true
+            # 修补 oplus_bsp_midas 行为，避免开机崩溃
+            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/fix_oplus_bsp_midas.patch
+            patch -p1 -F 3 < fix_oplus_bsp_midas.patch || true
+            # 应用 NTSync 补丁
+            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/ntsync_base.patch
+            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/ntsync_compat_${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch
+            patch -p1 -F 3 < ntsync_base.patch || true
+            patch -p1 -F 3 < ntsync_compat_${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch || true
+            # 开启 Droidspaces 容器所需内核支持
+            echo "CONFIG_PID_NS=y" >> ./arch/arm64/configs/gki_defconfig
+            echo "CONFIG_IPC_NS=y" >> ./arch/arm64/configs/gki_defconfig
+            echo "CONFIG_USER_NS=y" >> ./arch/arm64/configs/gki_defconfig
+            echo "CONFIG_SYSVIPC=y" >> ./arch/arm64/configs/gki_defconfig
+            echo "CONFIG_DEVTMPFS=y" >> ./arch/arm64/configs/gki_defconfig
+            echo "CONFIG_NAMESPACES=y" >> ./arch/arm64/configs/gki_defconfig
+            echo "CONFIG_POSIX_MQUEUE=y" >> ./arch/arm64/configs/gki_defconfig
+            echo "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y" >> ./arch/arm64/configs/gki_defconfig
+            echo "CONFIG_NETFILTER_XT_TARGET_LOG=y" >> ./arch/arm64/configs/gki_defconfig
+            echo "CONFIG_NETFILTER_XT_MATCH_RECENT=y" >> ./arch/arm64/configs/gki_defconfig
+            # 未经测试的配置选项，可能导致bug
+            #echo "CONFIG_CGROUP_DEVICE=y" >> ./arch/arm64/configs/gki_defconfig
+            #echo "CONFIG_CGROUP_PIDS=y" >> ./arch/arm64/configs/gki_defconfig
+            #echo "CONFIG_FW_LOADER_COMPRESS=y" >> ./arch/arm64/configs/gki_defconfig
+            #echo "CONFIG_BRIDGE_NETFILTER=y" >> ./arch/arm64/configs/gki_defconfig
+            #echo "CONFIG_NF_TABLES=y" >> ./arch/arm64/configs/gki_defconfig
+            # 开启 NTSync
+            echo "CONFIG_NTSYNC=y" >> ./arch/arm64/configs/gki_defconfig
+            if [[ "${{ github.event.inputs.droidspaces_enable }}" == "extend" ]]; then
+              echo "正在启用容器环境扩展支持..."
+              # 开启虚拟 HCI 设备支持
+              echo "CONFIG_BT_HCIVHCI=y" >> ./arch/arm64/configs/gki_defconfig
+              # 开启 systemd-coredump 支持
+              echo "CONFIG_STATIC_USERMODEHELPER=n" >> ./arch/arm64/configs/gki_defconfig
+              # 添加 Lindroid EVDI DRM 驱动
+              wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/evdi_drm.patch
+              patch -p1 -F 3 < evdi_drm.patch || true
+              echo "CONFIG_DRM_LINDROID_EVDI=y" >> ./arch/arm64/configs/gki_defconfig
+            fi
+          fi
+
+      - name: 启用ADIOS IO调度器
+        if: inputs.adios_enable
+        run: |
+          echo "正在启用ADIOS IO调度器(将截止时间优先调度算法与基于自主学习的自适应延迟控制算法相结合, 降低I/O延迟)…"
+          cd kernel_workspace
+          echo "CONFIG_MQ_IOSCHED_ADIOS=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y" >> ./common/arch/arm64/configs/gki_defconfig
+
+      - name: 启用Re-Kernel支持
+        if: inputs.rekernel_enable
+        run: |
+          echo "正在启用Re-Kernel支持(用于与Freezer,NoActive等软件配合使用,提升冻结后台能力)…"
+          cd kernel_workspace
+          echo "CONFIG_REKERNEL=y" >> ./common/arch/arm64/configs/gki_defconfig
+
+      - name: 启用内核级基带保护
+        if: inputs.baseband_guard
+        run: |
+          echo "正在启用启用内核级基带保护支持…"
+          cd kernel_workspace
+          echo "CONFIG_BBG=y" >> ./common/arch/arm64/configs/gki_defconfig
+          cd ./common
+          curl -sSL https://github.com/cctv18/Baseband-guard/raw/master/setup.sh | bash
+          sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
+
+      - name: 添加制作名称
+        run: |
+          cd kernel_workspace
+          echo "替换内核版本后缀..."
+          if [[ -n "${{ github.event.inputs.kernel_suffix }}" ]]; then
+            echo "当前内核版本后缀：${{ github.event.inputs.kernel_suffix }}"
+            for f in ./common/scripts/setlocalversion; do
+              sed -i "\$s|echo \"\\\$res\"|echo \"-${{ github.event.inputs.kernel_suffix }}\"|" "$f"
+            done
+            sudo sed -i 's/-4k/-${{ github.event.inputs.KERNEL_SUFFIX }}/g' ./common/arch/arm64/configs/gki_defconfig
+          else
+            echo "当前内核版本后缀：${{ env.KERNEL_NAME }}"
+            for f in ./common/scripts/setlocalversion; do
+              sed -i "\$s|echo \"\\\$res\"|echo \"-${{ env.KERNEL_NAME }}\"|" "$f"
+            done
+            sudo sed -i 's/-4k/-${{ env.KERNEL_NAME }}/g' ./common/arch/arm64/configs/gki_defconfig
+          fi
+          sed -i 's/${scm_version}//' ./common/scripts/setlocalversion
+          echo "CONFIG_LOCALVERSION_AUTO=n" >> ./common/arch/arm64/configs/gki_defconfig
+           
+      - name: 集成 NoMount（VFS 重定向，内建随源码编译）
+        run: |
+          cd kernel_workspace
+          curl -fsSL "https://raw.githubusercontent.com/maxsteeel/nomount/dev/kernel/setup.sh" -o /tmp/nomount_setup.sh
+          bash /tmp/nomount_setup.sh
+          f=./common/arch/arm64/configs/gki_defconfig
+          sed -i '/^CONFIG_NOMOUNT=/d; /^# CONFIG_NOMOUNT is not set/d' "$f"
+          echo "CONFIG_NOMOUNT=y" >> "$f"
+          echo "--- fs/Makefile ---"
+          grep -n 'nomount' common/fs/Makefile
+          echo "--- fs/Kconfig ---"
+          grep -n 'fs/nomount/Kconfig' common/fs/Kconfig
+          echo "--- defconfig ---"
+          grep -n '^CONFIG_NOMOUNT=' "$f"
+
+      - name: 构建内核
+        run: |
+          WORKDIR="$(pwd)"
+          export PATH="/usr/lib/ccache:$PATH"
+          export PATH="$WORKDIR/kernel_workspace/clang18/bin:$PATH"
+          export PATH="$WORKDIR/kernel_workspace/build-tools/bin:$PATH"
+          CLANG_DIR="$WORKDIR/kernel_workspace/clang18/bin"
+          CLANG_VERSION="$($CLANG_DIR/clang --version | head -n 1)"
+          LLD_VERSION="$($CLANG_DIR/ld.lld --version | head -n 1)"
+          echo "编译器信息:"
+          echo "Clang版本: $CLANG_VERSION"
+          echo "LLD版本: $LLD_VERSION"
+          pahole_version=$(pahole --version 2>/dev/null | head -n1); [ -z "$pahole_version" ] && echo "pahole版本：未安装" || echo "pahole版本：$pahole_version"
+          
+          export CCACHE_LOGFILE="${{ github.workspace }}/kernel_workspace/ccache.log"
+          export CCACHE_COMPILERCHECK="none"
+          export CCACHE_BASEDIR="${{ github.workspace }}"
+          export CCACHE_NOHASHDIR="true"
+          export CCACHE_NOHARDLINK="true"
+          export CCACHE_DIR="${{ env.CCACHE_DIR }}"
+          export CCACHE_MAXSIZE="3G"
+          export CCACHE_IS_KERNEL_COMPILING="true"
+          echo "sloppiness = file_stat_matches,include_file_ctime,include_file_mtime,pch_defines,file_macro,time_macros" >> "$CCACHE_DIR/ccache.conf"
+          
+          cd kernel_workspace/common
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/libfakestat.so
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/libfaketimeMT.so
+          chmod 777 ./*.so
+          export FAKESTAT="2025-05-25 12:00:00"
+          export FAKETIME="@2025-05-25 13:00:00"
+          echo "FAKESTAT=$FAKESTAT" >> $GITHUB_ENV
+          echo "FAKETIME=$FAKETIME" >> $GITHUB_ENV
+          SO_DIR=$(pwd)
+          export PRELOAD_LIBS="$SO_DIR/libfakestat.so $SO_DIR/libfaketimeMT.so"
+          #创建 CC (编译器) 包装器
+          echo '#!/bin/bash' > cc-wrapper
+          echo 'export LD_PRELOAD="'$PRELOAD_LIBS'"' >> cc-wrapper
+          echo 'export FAKESTAT="'$FAKESTAT'"' >> cc-wrapper
+          echo 'export FAKETIME="'$FAKETIME'"' >> cc-wrapper
+          echo 'ccache clang "$@"' >> cc-wrapper
+          #创建 LD (链接器) 包装器
+          echo '#!/bin/bash' > ld-wrapper
+          echo 'export LD_PRELOAD="'$PRELOAD_LIBS'"' >> ld-wrapper
+          echo 'export FAKESTAT="'$FAKESTAT'"' >> ld-wrapper
+          echo 'export FAKETIME="'$FAKETIME'"' >> ld-wrapper
+          echo 'ld.lld "$@"' >> ld-wrapper
+          
+          # 测试时间劫持测试是否正常工作
+          echo "--- [Wrapper Test] 正在创建通用的时间劫持测试脚本 ---"
+          echo '#!/bin/bash' > test-wrapper.sh
+          echo 'export LD_PRELOAD="'$PRELOAD_LIBS'"' >> test-wrapper.sh
+          echo 'export FAKESTAT="'$FAKESTAT'"' >> test-wrapper.sh
+          echo 'export FAKETIME="'$FAKETIME'"' >> test-wrapper.sh
+          echo 'echo ">>> Wrapper 内部环境检查完毕."' >> test-wrapper.sh
+          echo 'exec "$@"' >> test-wrapper.sh # 执行所有传入的参数
+          chmod +x test-wrapper.sh
+          echo "--- [Wrapper Test] 正在测试 (date) 命令 ---"
+          ./test-wrapper.sh date
+          echo "--- [Wrapper Test] 正在测试 (stat) 命令 ---"
+          ./test-wrapper.sh stat ./Makefile
+          echo "--- [Wrapper Test] 测试完毕 ---"
+          chmod +x cc-wrapper ld-wrapper
+          echo "--- 编译前环境时间: $(LD_PRELOAD=$PRELOAD_LIBS date) ---"
+          echo "--- 编译前环境文件时间戳: ---"
+          LD_PRELOAD=$PRELOAD_LIBS stat ./Makefile
+          
+          #在构建内核的同时清除不必要的.NET, Android NDK, Haskell, CodeQL运行库，清理空间且不阻塞后续步骤运行
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /opt/ghc &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" LD="ld.lld" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig &&
+          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image
+          
+          # 编译后时间劫持二次校验
+          echo "--- 编译后环境时间: $(LD_PRELOAD=$PRELOAD_LIBS date) ---"
+          echo "--- 编译后环境文件时间戳: ---"
+          LD_PRELOAD=$PRELOAD_LIBS stat ./Makefile
+          echo "内核编译完成！"
+          echo "ccache状态："
+          ccache -s
+          echo "编译后空间:"
+          df -h
+
+      - name: 校验隐藏功能与插件是否真正编入
+        run: |
+          set -euo pipefail
+          cd kernel_workspace/common
+          cfg=out/.config
+          echo "== 必需配置 =="
+          for k in CONFIG_KSU CONFIG_SECCOMP CONFIG_SECCOMP_FILTER CONFIG_NOMOUNT CONFIG_KEYS; do
+            if ! grep -qx "${k}=y" "$cfg"; then
+              echo "::error::缺少 ${k}=y"
+              exit 1
+            fi
+            echo "  OK ${k}=y"
+          done
+          echo "== SUSFS =="
+          if grep -qx 'CONFIG_KSU_SUSFS=y' "$cfg"; then
+            echo "  OK CONFIG_KSU_SUSFS=y"
+          else
+            echo "  WARN SUSFS 未启用（输入为 false 时属预期）"
+          fi
+          echo "== NoMount 编译产物 =="
+          if [ ! -f out/fs/nomount/nomount.o ]; then
+            echo "::error::NoMount 未编译进内核"
+            exit 1
+          fi
+          echo "  OK out/fs/nomount/nomount.o"
+          echo "== Seccomp 真过滤能力 =="
+          grep -q '^CONFIG_SECCOMP_FILTER=y' "$cfg"
+          echo "  OK 支持 SECCOMP_MODE_FILTER"
+          echo "校验完成"
+
+      - name: 保存新的 ccache 缓存
+        if: inputs.ccache_update || steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
+         
+      - name: 应用KPM并修补内核
+        if: inputs.kpm_enable
+        run: |
+          echo "正在应用KP-N并修补内核..."
+          cd kernel_workspace/common/out/arch/arm64/boot
+          wget https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kptools-linux
+          wget https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kpimg-linux
+          chmod +x ./kptools-linux
+          ./kptools-linux -p -i ./Image -k ./kpimg-linux -o ./oImage
+          rm -f Image
+          mv oImage Image
+          
+      - name: 注入 KPM 宿主（KernelPatch 0.14.0）
+        if: inputs.ksu_type == 'sukisu'
+        run: |
+          wget -q --no-check-certificate "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU_KernelPatch_patch/releases/download/kpm-ci/kpimg" -O kpimg || exit 0
+          wget -q --no-check-certificate "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU_KernelPatch_patch/releases/download/kpm-ci/kptools-linux" -O kptools-linux || exit 0
+          chmod +x kptools-linux
+          IMG=kernel_workspace/common/out/arch/arm64/boot/Image
+          ./kptools-linux -p -i "$IMG" -k ./kpimg -o "$IMG.kpm" && mv "$IMG.kpm" "$IMG"
+          echo "KPM host injected"
+
+      - name: 克隆 AnyKernel3 并打包
+        id: create_zip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd kernel_workspace
+          git clone https://github.com/cctv18/AnyKernel3 --depth=1
+          rm -rf ./AnyKernel3/.git
+          cd AnyKernel3
+          cp ../common/out/arch/arm64/boot/Image ./Image
+          if [[ ! -f ./Image ]]; then
+            echo "未找到内核镜像文件，构建可能出错"
+            exit 1
+          fi
+          if [[ ${{ github.event.inputs.ksu_type }} == "sukisu" ]]; then
+            KSU_TYPENAME="SukiSU"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
+            KSU_TYPENAME="BakaSU"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "ksunext" ]]; then
+            KSU_TYPENAME="KSUNext"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
+            KSU_TYPENAME="KSU"
+          else
+            KSU_TYPENAME="none"
+          fi
+          if [[ "${{ github.event.inputs.lz4kd_enable }}" == "true" ]]; then
+            wget https://raw.githubusercontent.com/$GITHUB_REPOSITORY/refs/heads/$GITHUB_REF_NAME/zram.zip
+          fi
+          if [[ ${{ github.event.inputs.kpm_enable }} == 'true' ]]; then
+            wget https://github.com/cctv18/KPatch-Next/releases/latest/download/kpn.zip
+          fi
+          # NoMount 用户态 metamodule（与内核同源的官方 Release）
+          echo "正在获取 NoMount metamodule..."
+          gh release download -R maxsteeel/nomount -p 'NoMount-*.zip' -D . --clobber
+          mv NoMount-*.zip nomount.zip
+          unzip -l nomount.zip | grep -q 'module.prop'
+          echo "NoMount metamodule 已就绪: $(ls -l nomount.zip)"
+          # 强制开机启用隐藏功能：作者提供的 force_feature 内核启动参数
+          sed -i '/^split_boot$/a patch_cmdline "force_feature" "force_feature=selinux_hide:1,avc_spoof:1"' anykernel.sh
+          # 随包自动安装 NoMount metamodule（沿用 zram/kpn 的安装方式）
+          cat >> anykernel.sh <<'AK3NOMOUND'
+          if [ -f "$AKHOME/nomount.zip" ]; then
+              MODULE_PATH="$AKHOME/nomount.zip"
+              KSUD_PATH="/data/adb/ksud"
+              if [ -f "$KSUD_PATH" ]; then
+                  ui_print "Installing NoMount Metamodule..."
+                  /data/adb/ksud module install "$MODULE_PATH"
+                  ui_print "Installation Complete!"
+              else
+                  ui_print "KSUD Not Found, skipping NoMount installation..."
+              fi
+          else
+              ui_print "NoMount module Not Found, skipping NoMount installation..."
+          fi
+          AK3NOMOUND
+          echo "--- anykernel.sh force_feature ---"
+          grep -n 'force_feature' anykernel.sh
+          echo "--- anykernel.sh nomount ---"
+          grep -n 'nomount' anykernel.sh
+          if [[ -n "${{ github.event.inputs.kernel_suffix }}" ]]; then
+            AK3_NAME=AnyKernel3_${KSU_TYPENAME}_${{ env.KSUVER }}_${{ env.KERNEL_VERSION }}_${{ github.event.inputs.kernel_suffix }}.zip
+          else
+            AK3_NAME=AnyKernel3_${KSU_TYPENAME}_${{ env.KSUVER }}_${{ env.KERNEL_VERSION }}_${{ env.KERNEL_NAME }}.zip
+          fi
+          zip -r ../$AK3_NAME ./*
+          echo "ak3name=$AK3_NAME" >> $GITHUB_OUTPUT
+          
+          #为AK3添加注释（调试信息）
+          CLEAN_SUB_VERSION="${{ env.SUB_VERSION }}"
+          CLEAN_SUB_VERSION="${CLEAN_SUB_VERSION%_mtk}"
+          if [[ -n "${{ github.event.inputs.kernel_suffix }}" ]]; then
+            FULL_VERSION=${{ env.KERNEL_VERSION }}.${CLEAN_SUB_VERSION}-${{ github.event.inputs.kernel_suffix }}
+          else
+            FULL_VERSION=${{ env.KERNEL_VERSION }}.${CLEAN_SUB_VERSION}-${{ env.KERNEL_NAME }}
+          fi
+          TIME_NOW="$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')"
+          echo "Author: $GITHUB_ACTOR" > ./ak3.log
+          echo "Repo: $GITHUB_REPOSITORY" >> ./ak3.log
+          echo "Branch: $GITHUB_REF_NAME" >> ./ak3.log
+          echo "Run ID: $GITHUB_RUN_ID" >> ./ak3.log
+          echo "Commit: $GITHUB_SHA" >> ./ak3.log
+          echo "Time: $TIME_NOW" >> ./ak3.log
+          echo "Kernel Ver: $FULL_VERSION" >> ./ak3.log
+          echo "KSU Branch: ${KSU_TYPENAME}" >> ./ak3.log
+          echo "KSU Ver: ${KSUVER}" >> ./ak3.log
+          echo "susfs: ${{ github.event.inputs.susfs_enable }}" >> ./ak3.log
+          echo "KPM: ${{ github.event.inputs.kpm_enable }}" >> ./ak3.log
+          echo "LZ4: ${{ github.event.inputs.lz4_enable }}" >> ./ak3.log
+          echo "LZ4KD: ${{ github.event.inputs.lz4kd_enable }}" >> ./ak3.log
+          echo "IPset: ${{ github.event.inputs.better_net }}" >> ./ak3.log
+          echo "BBR&Brutal: ${{ github.event.inputs.bbr_enable }}" >> ./ak3.log
+          echo "Droidspaces: ${{ github.event.inputs.droidspaces_enable }}" >> ./ak3.log
+          echo "ADIOS: ${{ github.event.inputs.adios_enable }}" >> ./ak3.log
+          echo "Re-Kernel: ${{ github.event.inputs.rekernel_enable }}" >> ./ak3.log
+          echo "BBG: ${{ github.event.inputs.baseband_guard }}" >> ./ak3.log
+          zip -z ../$AK3_NAME < ./ak3.log
+
+      - name: 上传 Ccache 调试日志
+        if: always() && inputs.ccache_debug
+        uses: actions/upload-artifact@v7
+        with:
+          name: ccache-debug-log
+          path: ${{ github.workspace }}/kernel_workspace/ccache.log
+          archive: true
+
+      - name: 上传 ZIP 工件
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ github.workspace }}/kernel_workspace/AnyKernel*.zip
+          archive: false
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+      
+    steps:
+      - name: 下载 ZIP 工件
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.ak3name }}
+          path: ./release_zips
+          skip-decompress: true
+
+      - name: 设置环境变量
+        run: |
+          CLEAN_SUB_VERSION="${{ env.SUB_VERSION }}"
+          CLEAN_SUB_VERSION="${CLEAN_SUB_VERSION%_mtk}"
+          if [[ -n "${{ github.event.inputs.kernel_suffix }}" ]]; then
+            FULL_VERSION=${{ env.KERNEL_VERSION }}.${CLEAN_SUB_VERSION}-${{ github.event.inputs.kernel_suffix }}
+            echo "FULL_VERSION=$FULL_VERSION" >> $GITHUB_ENV
+            export FULL_VERSION=$FULL_VERSION
+          else
+            FULL_VERSION=${{ env.KERNEL_VERSION }}.${CLEAN_SUB_VERSION}-${{ env.KERNEL_NAME }}
+            echo "FULL_VERSION=$FULL_VERSION" >> $GITHUB_ENV
+            export FULL_VERSION=$FULL_VERSION
+          fi
+          TIME="$(TZ='Asia/Shanghai' date +'%y%m%d%H%M%S')"
+          TIME_FORM="$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')"
+          echo "TIME=$TIME" >> $GITHUB_ENV
+          echo "TIME_FORM=$TIME_FORM" >> $GITHUB_ENV
+          TAG_HEAD="OPPO-OPlus-Realme-build"
+          echo "TAG_HEAD=$TAG_HEAD" >> $GITHUB_ENV
+          if [[ ${{ github.event.inputs.ksu_type }} == "sukisu" ]]; then
+            KSU_TYPENAME="SukiSU Nova"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
+            KSU_TYPENAME="BakaSU"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "ksunext" ]]; then
+            KSU_TYPENAME="KernelSU Next"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
+            KSU_TYPENAME="KSU"
+          else
+            KSU_TYPENAME="无内置KSU"
+          fi
+          echo "KSU_TYPENAME=$KSU_TYPENAME" >> $GITHUB_ENV
+         
+      - name: 创建发布
+        id: create_release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat << 'EOF' > release_notes.md
+          ### 📱 欧加真 ${{ env.KSU_TYPENAME }} MT6991 通用内核 | 构建信息
+          - 内核版本号: ${{ env.FULL_VERSION }}
+          - 编译时间: ${{ env.TIME_FORM }}
+          - 机型：欧加真天玑9400+通用 ${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }} 内核（基于一加Ace5 Ultra ${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }} 版官方OKI源码）
+          - KSU分支：${{ env.KSU_TYPENAME }}
+          - susfs支持：${{ github.event.inputs.susfs_enable }}
+          - KPM支持 ：${{ github.event.inputs.kpm_enable }}
+          - LZ4支持：${{ github.event.inputs.lz4_enable }}
+          - LZ4KD支持：${{ github.event.inputs.lz4kd_enable }}
+          - 网络功能增强：${{ github.event.inputs.better_net }}
+          - BBR/Brutal 等拥塞控制算法支持：${{ github.event.inputs.bbr_enable }}
+          - Droidspaces 容器支持：${{ github.event.inputs.droidspaces_enable }}
+          - ADIOS IO调度器支持：${{ github.event.inputs.adios_enable }}
+          - Re-Kernel支持：${{ github.event.inputs.rekernel_enable }}
+          - 内核级基带保护支持：${{ github.event.inputs.baseband_guard }}
+          - BakaSU管理器下载：[BakaSU_CI](https://github.com/cctv18/BakaSU_CI/releases)
+          - SukiSU Nova管理器下载：[SukiSU Nova](https://github.com/SukiSU-Ultra/SukiSU-Ultra/releases)
+                    - KSU原版管理器下载：[KernelSU](https://github.com/tiann/KernelSU/releases)
+          
+          ### ⏫️ 更新内容：
+          - 更新${{ env.KSU_TYPENAME }}至最新版本（${{ needs.build.outputs.ksuver }}）
+          - (预留)
+          
+          ### 📋 安装方法 | Installation Guide
+          1. 若你的手机已经安装了第三方Recovery（如TWRP)，可下载对应机型的AnyKernel刷机包后进入Recovery模式，通过Recovery刷入刷机包后重启设备；
+          2. 若你的手机之前已有 root 权限，可在手机上安装[HorizonKernelFlasher](https://github.com/libxzr/HorizonKernelFlasher/releases)，在HorizonKernelFlasher中刷入AnyKernel刷机包并重启；
+          3. 若你之前已刷入SukiSU Nova内核，且SukiSU Nova管理器已更新至最新版本，可在SukiSU Nova管理器中直接刷入AnyKernel刷机包并重启；
+          4. 刷入无lz4kd补丁版的内核前若刷入过lz4kd补丁版的内核，为避免出错，请先关闭zram模块；
+          5. 由于KernelSU上游更新了元模块功能，最新版KSU管理器（包括除KernelSU Next以外的各分支）需要配合元模块(metamodule)才能正常挂载模块。目前的元模块包括[meta overlayfs](https://github.com/KernelSU-Modules-Repo/meta-overlayfs), [mountify](https://github.com/backslashxx/mountify), [meta magicmount](https://github.com/7a72/meta-magic_mount/), [meta magicmount rs](https://github.com/Tools-cx-app/meta-magic_mount/), [hybrid mount](https://github.com/YuzakiKokuban/meta-hybrid_mount)等。若你是第一次使用KSU或刚从旧版KSU管理器升级至新版，请先安装一个元模块，这样其他涉及系统挂载的模块才能正常运行；
+          6. KernelPatch Next（即KPN）是一个独立于KSU的KPM实现，可以运行在任意KSU/面具环境中（不适用于Apatch），且不能与(Re)SukiSU内置的kpm功能共同使用，使用前请保证你的内核没有内置的kpm实现/修补。
+          
+          #### ※※※刷写内核有风险，为防止出现意外导致手机变砖，在刷入内核前请务必用[KernelFlasher](https://github.com/capntrips/KernelFlasher)等软件备份boot等关键启动分区!※※※
+          EOF
+
+          gh release create "${{ env.TAG_HEAD }}-${{ env.TIME }}" \
+            --repo "${{ github.repository }}" \
+            --title "${{ env.TAG_HEAD }}-${{ env.FULL_VERSION }}" \
+            --notes-file release_notes.md \
+            release_zips/AnyKernel3_*.zip
