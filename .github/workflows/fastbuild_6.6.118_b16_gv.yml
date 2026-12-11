@@ -160,8 +160,11 @@ jobs:
           cd kernel_workspace/common
           echo "修改前："
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) = ' Makefile
-          grep -q '^SUBLEVEL = 89$' Makefile
-          sed -i 's/^SUBLEVEL = 89$/SUBLEVEL = 118/' Makefile
+          if grep -q '^SUBLEVEL = 89$' Makefile; then
+            sed -i 's/^SUBLEVEL = 89$/SUBLEVEL = 118/' Makefile
+          else
+            echo "SUBLEVEL 已是 118（b_16.0.0 原生），跳过"
+          fi
           echo "修改后："
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) = ' Makefile
       - name: 配置ccache目录
