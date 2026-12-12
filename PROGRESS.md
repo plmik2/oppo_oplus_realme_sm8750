@@ -152,3 +152,35 @@ v19 已加入诊断：
 | v19 | `d_path` 缓冲 64 字节装不下 120+ 字符路径 | 改 512 |
 | gvctl | `argc < 3` 拦住无 pid 的 rec/clr 命令 | 改 `argc < 2` 并单独判断 |
 | gvctl | printf 三元表达式两个格式串共用参数，失败分支打到地址而非返回码 | 拆成 if/else |
+
+## 八、v19 诊断版已备好（2026-12-12 13:37）
+
+编译成功，镜像已打包但**尚未刷入**（等用户醒了再刷，避免刷机重启影响闹钟）。
+
+```
+镜像  bootwork/pack/new_boot.img   67108864 字节
+md5   5e19c340bf3538aabafb7a7262fc61c4
+验证  含 "mts: bp event ok" / "mts: bp first hit" 各 1 处
+```
+
+### 刷入后要看的两个关键日志
+
+```
+dmesg | grep "mts: bp"
+```
+
+- 有 `bp event ok` 但没有 `bp first hit` → 事件创建成功、硬件未装断点，下一步改 `exclude_kernel = 1`
+- 连 `bp event ok` 都没有 → `register_user_hw_breakpoint` 直接失败，要看返回码
+- 两个都有 → 断点可用，直接进入抓相机阶段
+
+### 编译报错经验
+
+`error: no member named 'hw_perf_event' in 'struct hw_perf_event'`
+
+6.6 的 `struct hw_perf_event` 是 union 布局，槽位索引直接是 `hw.idx`，不存在 `hw.hw_perf_event.idx`。
+
+### 日志下载方法
+
+`/actions/jobs/{id}/logs` 直接请求会 403（S3 签名问题）。
+
+改用 `/actions/runs/{id}/logs` 拿整个 zip，请求头带 `Accept: application/vnd.github+json`，可以正常解出每个 step 的文本。
