@@ -172,11 +172,11 @@ static int mts_broadcast(const void *payload, u32 plen, u16 sport, u16 dport, u8
 	struct mts_pkt *p;
 
 	if (!g_nl_sk || !plen)
-		return;
+		return -EINVAL;
 	/* 没有监听者就别费劲分配了 */
 	if (!netlink_has_listeners(g_nl_sk, 1)) {
 		atomic_inc(&g_drop);
-		return;
+		return -ENOTCONN;
 	}
 	if (plen > GV_MAX_PAYLOAD)
 		plen = GV_MAX_PAYLOAD;
@@ -202,10 +202,12 @@ static int mts_broadcast(const void *payload, u32 plen, u16 sport, u16 dport, u8
 	memcpy(p->data, payload, plen);
 
 	NETLINK_CB(skb).dst_group = 1;
-	if (netlink_broadcast(g_nl_sk, skb, 0, 1, GFP_ATOMIC) == 0)
+	if (netlink_broadcast(g_nl_sk, skb, 0, 1, GFP_ATOMIC) == 0) {
 		atomic_inc(&g_sent);
-	else
-		atomic_inc(&g_drop);
+		return 0;
+	}
+	atomic_inc(&g_drop);
+	return -EIO;
 }
 
 /* 不计数版本：给帧节拍这类非包数据用 */
