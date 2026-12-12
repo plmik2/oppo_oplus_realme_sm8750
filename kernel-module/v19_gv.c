@@ -593,8 +593,7 @@ static int mts_set_bp(u32 pid, u64 addr, u32 type, u32 len)
 	}
 	g_bp_task = task;
 	g_bp_addr = addr;
-	pr_info("mts: bp event ok state=%d addr=%llx type=%u len=%u hp=%d\n",
-		g_bp->state, addr, type, bl, g_bp->hw.hw_perf_event.idx);
+	pr_info("mts: bp event ok addr=%llx type=%u len=%u\n", addr, type, bl);
 	perf_event_enable(g_bp);   /* 双保险：显式开启 */
 	return 0;
 }
