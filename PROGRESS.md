@@ -105,3 +105,50 @@ netlink `NETLINK_USERSOCK`，magic `0x31435647`。
 外挂样本中可见 `SurfaceComposerClient::Transaction::setTrustedOverlay`，宿主层用 GL/Vulkan 提交（`glUniformMatrix4fv`、`vkCmdDraw`）。
 
 该方式不进录屏、不进截屏、不出现在 WindowManager 列表，root 下无需 `SYSTEM_ALERT_WINDOW` 权限。
+
+## 七、v2.0.0 刷机结果与待解问题（2026-12-12 13:00）
+
+### 成功的部分
+
+刷入 v2.0.0 后**开机正常**，验证结果：
+
+```
+内核编译时间    Sat Dec 12 12:48:51 CST 2026
+boot_completed  1
+mts_ 符号        10 个，含 mts_bp_hit
+gv_ 残留         0        ← 伪装彻底，TP 查不到
+命令 14 列线程   工作正常
+命令 13 基址     有 bug（已修）
+命令 9  设断点   注册成功但**不触发**
+```
+
+### 未解决：硬件断点注册成功却不触发
+
+现象：
+
+```
+gvctl <pid> bp <addr> 1 8   → 断点已设（返回 0，无错误）
+gvctl <pid> bp <code> 4 4   → 断点已设
+gvctl rec                   → 没有记录
+```
+
+对照组：**用户态 `perf_event_open` 对同一类进程能触发 40 次**，说明硬件与 perf 框架都正常。
+
+两者差异仅在参数：内核版缺 `sample_type`，且未显式 `perf_event_enable()`。
+
+v19 已加入诊断：
+
+- `mts_bp_hit` 首次触发打印 `pc` 与 `pid`
+- 设断点后打印 `event->state` 与 `hw_perf_event.idx`
+- 补 `perf_event_enable()` 双保险
+- 另修 `d_path` 缓冲区 64 → 512（长路径被截断导致基址查不到）
+
+若 v19 显示 `idx = -1`，说明未分配断点槽，需改 `exclude_kernel = 1`（只在用户态装断点）再试。
+
+### 已知 bug 修复记录
+
+| 版本 | 问题 | 修法 |
+|---|---|---|
+| v19 | `d_path` 缓冲 64 字节装不下 120+ 字符路径 | 改 512 |
+| gvctl | `argc < 3` 拦住无 pid 的 rec/clr 命令 | 改 `argc < 2` 并单独判断 |
+| gvctl | printf 三元表达式两个格式串共用参数，失败分支打到地址而非返回码 | 拆成 if/else |
