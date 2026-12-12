@@ -119,7 +119,7 @@ static void hexdump(uint64_t addr, const uint8_t *d, uint32_t n)
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) {
+    if (argc < 2) {
         fprintf(stderr,
           "用法:\n"
           "  gvctl <pid> base <模块名片段>\n"
@@ -128,6 +128,10 @@ int main(int argc, char **argv)
           "  gvctl <pid> ptr <addr_hex>\n"
           "  gvctl <pid> bp <addr_hex> [type] [len]\n"
           "  gvctl rec | clr | delbp\n");
+        return 1;
+    }
+    if (argc < 3 && strcmp(argv[1], "rec") && strcmp(argv[1], "clr") && strcmp(argv[1], "delbp")) {
+        fprintf(stderr, "缺少参数\n");
         return 1;
     }
 
@@ -251,9 +255,11 @@ int main(int argc, char **argv)
             if (p->dir != 8) continue;
             int64_t rc;
             memcpy(&rc, p->data, sizeof(rc));
-            printf(rc == 0 ? "断点已设: 0x%llx type=%u len=%u\n"
-                           : "设断点失败: %lld\n",
-                   (unsigned long long)addr, type, len, (long long)rc);
+            if (rc == 0)
+                printf("断点已设: 0x%llx type=%u len=%u\n",
+                       (unsigned long long)addr, type, len);
+            else
+                printf("设断点失败: %lld\n", (long long)rc);
             break;
         }
     } else {
