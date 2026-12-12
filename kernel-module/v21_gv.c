@@ -55,6 +55,8 @@
 #include <linux/sched/mm.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/perf_event.h>
+#include <linux/slab.h>
+#include <linux/rcupdate.h>
 
 /* ------------------------------------------------------------------ 配置 */
 
@@ -641,12 +643,20 @@ static void mts_do_mod_base(u32 pid, const char *name)
 	if (!name || !name[0])
 		goto reply;
 
-	task = pid_task(find_vpid(pid), PIDTYPE_PID);
+	{
+		struct pid *pp = find_get_pid(pid);
+		if (!pp)
+			goto reply;
+		task = get_pid_task(pp, PIDTYPE_PID);
+		put_pid(pp);
+	}
 	if (!task)
 		goto reply;
 	mm = get_task_mm(task);
-	if (!mm)
+	if (!mm) {
+		put_task_struct(task);
 		goto reply;
+	}
 
 	mmap_read_lock(mm);
 	VMA_ITERATOR(vmi, mm, 0);
@@ -668,25 +678,44 @@ static void mts_do_mod_base(u32 pid, const char *name)
 	}
 	mmap_read_unlock(mm);
 	mmput(mm);
+	put_task_struct(task);
 reply:
 	mts_broadcast(&out, sizeof(out), 0, 0, 9);
 }
 
+#define MTS_THR_MAX 256
+
 static void mts_do_list_threads(u32 pid)
 {
 	struct task_struct *task, *t;
-	struct mts_thrinfo ti;
+	struct mts_thrinfo *tmp;
+	u32 n = 0, i;
 
-	task = pid_task(find_vpid(pid), PIDTYPE_PID);
-	if (!task)
+	/* 256 条 × 20 字节约 5 KB，不能放内核栈（只有 16 KB） */
+	tmp = kmalloc_array(MTS_THR_MAX, sizeof(*tmp), GFP_KERNEL);
+	if (!tmp)
 		return;
-	t = task;
-	do {
-		memset(&ti, 0, sizeof(ti));
-		ti.tid = (u32)t->pid;
-		memcpy(ti.comm, t->comm, sizeof(ti.comm) - 1);
-		mts_broadcast(&ti, sizeof(ti), 0, 0, 10);
-	} while_each_thread(task, t);
+
+	/* 遍历 thread_group 必须持 RCU 读锁，否则线程退出时会踩到已释放的 task。
+	 * RCU 内只拷数据，广播放到锁外，避免在 RCU 临界区里走网络栈。 */
+	rcu_read_lock();
+	task = pid_task(find_vpid(pid), PIDTYPE_PID);
+	if (task) {
+		t = task;
+		do {
+			if (n >= MTS_THR_MAX)
+				break;
+			memset(&tmp[n], 0, sizeof(tmp[n]));
+			tmp[n].tid = (u32)t->pid;
+			memcpy(tmp[n].comm, t->comm, sizeof(tmp[n].comm) - 1);
+			n++;
+		} while_each_thread(task, t);
+	}
+	rcu_read_unlock();
+
+	for (i = 0; i < n; i++)
+		mts_broadcast(&tmp[i], sizeof(tmp[i]), 0, 0, 10);
+	kfree(tmp);
 }
 
 static void mts_do_read_ptr(u32 pid, u64 addr)
