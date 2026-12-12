@@ -184,3 +184,34 @@ dmesg | grep "mts: bp"
 `/actions/jobs/{id}/logs` 直接请求会 403（S3 签名问题）。
 
 改用 `/actions/runs/{id}/logs` 拿整个 zip，请求头带 `Accept: application/vnd.github+json`，可以正常解出每个 step 的文本。
+
+## 九、硬件断点通道打通（2026-12-12 17:30）
+
+v21 刷入后，断点从「注册成功但不触发」到「能读出完整寄存器现场」全部打通。
+
+### 验证输出
+
+```
+#1 pc=0x400804 bp=0x313206b0 lr=0x40082c sp=0x7fc78fe8b0 tid=16880
+     x0=313206b0 x1=7ce x2=0 x3=0
+
+dmesg:
+mts: bp event ok addr=313206b0 type=1 len=8
+mts: bp first hit pc=400804 pid=16880
+mts: get_bp n=256 ok=40 bad=0 last=0
+```
+
+### 踩过的关键坑
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 断点注册返回 0 但 `rec` 永远空 | `GET_BP` 在 spinlock 内调 `netlink_broadcast`，走网络栈会静默失败 | 锁内只 memcpy 快照，放锁后再广播 |
+| 编译报 `no member named hw_perf_event` | 6.6 的 `struct hw_perf_event` 是 union 布局 | 不要访问 `hw.hw_perf_event.idx` |
+| `mts_broadcast` 编译失败 | 改返回 int 后有三条路径仍是裸 `return;` | 全部补上错误码，尾部补 `return 0/-EIO` |
+| 线程遍历可能 panic | `while_each_thread` 未持 RCU 读锁 | `rcu_read_lock()` 内只拷数据，锁外广播 |
+| 内核栈溢出风险 | 线程数组 256×20 字节放栈上（内核栈仅 16KB） | 改 `kmalloc_array` + `kfree` |
+| task 释放后使用 | `pid_task(find_vpid())` 无引用保护 | `find_get_pid` + `get_pid_task` + `put_task_struct` |
+
+### 接口现状
+
+命令 9（设断点）支持传 tid，可挂到具体线程；命令 10 每次最多回传 40 条记录，含 pc/lr/sp/x0-x7。
